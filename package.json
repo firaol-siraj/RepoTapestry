@@ -6,21 +6,44 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "visual:evolution": "node scripts/evolution-visual.mjs",
+    "smoke:evolution": "node scripts/evolution-smoke.mjs",
+    "verify:evolution": "node scripts/evolution-verification.mjs",
+    "test": "DATABASE_URL=postgresql://test:test@localhost:5432/repotapestry_test tsx --conditions=react-server --test tests/*.test.ts",
+    "test:pg": "tsx --conditions=react-server --test tests/postgres/*.test.ts"
   },
   "dependencies": {
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
+    "better-auth": "^1.7.30",
+    "dotenv": "^18.0.10",
+    "framer-motion": "^15.0.2",
+    "lucide-react": "^1.91.0",
     "next": "16.5.1",
+    "pg": "^8.23.1",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "server-only": "^0.0.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",
     "@types/node": "^20",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^10",
     "eslint-config-next": "16.5.1",
+    "lighthouse": "^13.9.0",
+    "playwright": "^1.66.0",
+    "prisma": "^7.10.1",
     "tailwindcss": "4.3.3",
+    "tsx": "^4.23.15",
     "typescript": "^5"
+  },
+  "allowScripts": {
+    "prisma@7.10.1": true,
+    "@prisma/engines@7.10.1": true
   }
 }
