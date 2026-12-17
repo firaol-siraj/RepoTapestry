@@ -1,0 +1,40 @@
+{
+  "summary": {
+    "passed": 8,
+    "failed": 0
+  },
+  "results": [
+    {
+      "name": "dashboard",
+      "ok": true
+    },
+    {
+      "name": "repositories",
+      "ok": true
+    },
+    {
+      "name": "code-search",
+      "ok": true
+    },
+    {
+      "name": "architecture",
+      "ok": true
+    },
+    {
+      "name": "architecture-compare",
+      "ok": true
+    },
+    {
+      "name": "investigations",
+      "ok": true
+    },
+    {
+      "name": "evolution",
+      "ok": true
+    },
+    {
+      "name": "evolution-preview",
+      "ok": true
+    }
+  ]
+}
