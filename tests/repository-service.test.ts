@@ -49,6 +49,10 @@ function createMockRepositoryDb(initialMembers: MockMember[]) {
   const nextId = (prefix: string) => `${prefix}_${seq++}`;
 
   const client = {
+    workspace: {
+      findUnique: async () => ({ defaultRepositoryId: null }),
+      updateMany: async () => ({ count: 0 }),
+    },
     workspaceMember: {
       findUnique: async ({
         where,

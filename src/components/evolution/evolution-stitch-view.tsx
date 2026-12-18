@@ -240,6 +240,8 @@ export function EvolutionStitchView({
   repositories = [],
   selectedRepositoryId = null,
   aiAvailable = false,
+  aiEnabled = true,
+  repositoryExcluded = false,
   initialRange,
   initialModule,
   initialCommit,
@@ -255,6 +257,8 @@ export function EvolutionStitchView({
   repositories?: readonly EvolutionSidebarRepository[];
   selectedRepositoryId?: string | null;
   aiAvailable?: boolean;
+  aiEnabled?: boolean;
+  repositoryExcluded?: boolean;
   initialRange?: string;
   initialModule?: string;
   initialCommit?: string;
@@ -334,18 +338,35 @@ export function EvolutionStitchView({
     loadedDetails.current.add(sha);
     try {
       const commit = await responseData<EvolutionCommit>(await fetch(`${evolutionApi}/commits/${encodeURIComponent(sha)}`, { cache: "no-store" }));
+      let resolvedCommit = commit;
+      if (aiEnabled && aiAvailable && !repositoryExcluded) {
+        try {
+          const summary = await responseData<{ sha: string; summary: string; summaryKind: EvolutionCommit["summaryKind"] }>(await fetch(`${evolutionApi}/commits/${encodeURIComponent(sha)}/summary`, { method: "POST" }));
+          resolvedCommit = { ...commit, summary: summary.summary, summaryKind: summary.summaryKind };
+        } catch {
+          // The deterministic summary from the commit detail remains visible if AI is rate limited or unavailable.
+        }
+      }
       setPageData((current) => ({
         ...current,
-        commits: current.commits.some((item) => item.sha === commit.sha)
-          ? current.commits.map((item) => item.sha === commit.sha ? commit : item)
-          : [commit, ...current.commits],
-        selectedSha: commit.sha,
+        commits: current.commits.some((item) => item.sha === resolvedCommit.sha)
+          ? current.commits.map((item) => item.sha === resolvedCommit.sha ? resolvedCommit : item)
+          : [resolvedCommit, ...current.commits],
+        selectedSha: resolvedCommit.sha,
       }));
     } catch (error) {
       loadedDetails.current.delete(sha);
       setToast(error instanceof Error ? error.message : "Unable to load commit details.");
     }
   }
+
+  useEffect(() => {
+    if (!interactive || !initialCommit) return;
+    const frame = window.requestAnimationFrame(() => void loadCommit(initialCommit));
+    return () => window.cancelAnimationFrame(frame);
+    // The initial selection is intentionally loaded once for this workspace/repository keyed view.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [interactive, initialCommit]);
 
   async function setCommit(commit: EvolutionCommit, shouldOpenInspector = true) {
     setSelectedSha(commit.sha);
@@ -458,6 +479,8 @@ export function EvolutionStitchView({
 
   async function investigateSelectedCommit() {
     if (!selectedCommit || !interactive || investigating) return;
+    if (!aiEnabled) { setToast("AI Investigations are turned off for this workspace. Saved reports stay readable; new investigations and follow-ups are paused."); return; }
+    if (repositoryExcluded) { setToast("This repository is excluded from AI Investigations."); return; }
     if (!aiAvailable) { setToast("AI provider is not configured."); return; }
     if (selectedCommit.sha !== pageData.repository.indexedSha) { setToast("Index this commit before starting an investigation."); return; }
     setInvestigating(true);
@@ -725,7 +748,7 @@ export function EvolutionStitchView({
                 <div className="flex flex-wrap items-center gap-1">
                   <button type="button" onClick={openCommitDiff} className={`${mainButton} hidden sm:inline-flex`}><GitCommitHorizontal aria-hidden="true" className="h-3.5 w-3.5" />Open diff</button>
                   <button type="button" onClick={() => openArchitectureImpact()} className={`${mainButton} hidden sm:inline-flex`}><GitBranch aria-hidden="true" className="h-3.5 w-3.5 text-evo-accent" />View architecture impact</button>
-                  <button type="button" disabled={investigating || !aiAvailable || selectedCommit.sha !== pageData.repository.indexedSha} title={!aiAvailable ? "AI provider is not configured" : selectedCommit.sha !== pageData.repository.indexedSha ? "Index this commit before starting an investigation" : undefined} onClick={() => void investigateSelectedCommit()} className="inline-flex min-h-8 items-center justify-center gap-1 rounded-xl bg-evo-accent px-2 py-1 text-xs font-medium text-white transition-colors duration-120 hover:bg-evo-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-evo-accent disabled:cursor-not-allowed disabled:opacity-55"><Sparkles aria-hidden="true" className="h-3.5 w-3.5" />{investigating ? "Starting…" : "Investigate this change"}</button>
+                  <button type="button" disabled={investigating || !aiAvailable || !aiEnabled || repositoryExcluded || selectedCommit.sha !== pageData.repository.indexedSha} title={!aiEnabled ? "AI Investigations are turned off for this workspace" : repositoryExcluded ? "This repository is excluded from AI Investigations" : !aiAvailable ? "AI provider is not configured" : selectedCommit.sha !== pageData.repository.indexedSha ? "Index this commit before starting an investigation" : undefined} onClick={() => void investigateSelectedCommit()} className="inline-flex min-h-8 items-center justify-center gap-1 rounded-xl bg-evo-accent px-2 py-1 text-xs font-medium text-white transition-colors duration-120 hover:bg-evo-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-evo-accent disabled:cursor-not-allowed disabled:opacity-55"><Sparkles aria-hidden="true" className="h-3.5 w-3.5" />{investigating ? "Starting…" : !aiEnabled || repositoryExcluded ? "AI unavailable" : "Investigate this change"}</button>
                 </div>
               </div>
               {interactive && selectedCommit.sha !== pageData.repository.indexedSha ? <p role="note" className="mt-2 text-xs leading-4 text-evo-secondary">Investigations require the repository&apos;s indexed revision. This commit is historical and has not been indexed.</p> : null}

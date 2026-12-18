@@ -95,9 +95,10 @@ export async function requireReadableEvolutionRepository(
       externalId: true,
       defaultBranch: true,
       indexingStatus: true,
+      aiExcluded: true,
       contentCommitSha: true,
       currentRevision: { select: { commitSha: true } },
-      workspace: { select: { slug: true } },
+      workspace: { select: { slug: true, aiInvestigationsEnabled: true } },
     },
   });
   if (!repository) throw new ServiceError("NOT_FOUND", 404, "Repository not found.");

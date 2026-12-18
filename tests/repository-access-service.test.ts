@@ -58,6 +58,9 @@ describe("repository-access-service", () => {
     clearRepositoryAccessCache();
     const now = new Date();
     const mockDb = {
+      workspace: {
+        findUnique: async () => ({ defaultRepositoryId: null }),
+      },
       workspaceMember: {
         findUnique: async ({
           where,

@@ -31,6 +31,7 @@ export type RepositorySummary = {
   fullName: string;
   defaultBranch: string;
   visibility: RepositoryVisibility;
+  aiExcluded: boolean;
   indexingStatus: IndexingStatus;
   currentRevisionId: string | null;
   lastIndexedAt: Date | null;
@@ -88,6 +89,7 @@ export async function listRepositoriesForWorkspace(
     fullName: repo.fullName,
     defaultBranch: repo.defaultBranch,
     visibility: repo.visibility,
+    aiExcluded: repo.aiExcluded,
     indexingStatus: repo.indexingStatus,
     currentRevisionId: repo.currentRevisionId,
     lastIndexedAt: repo.lastIndexedAt,
@@ -103,7 +105,20 @@ export async function listRepositoriesForWorkspace(
     mapped,
     accessDeps,
   );
-  return readable;
+  const workspace = await db.workspace.findUnique({
+    where: { id: workspaceId },
+    select: { defaultRepositoryId: true },
+  });
+  if (!workspace?.defaultRepositoryId) return readable;
+  const preferredIndex = readable.findIndex(
+    (repository) => repository.id === workspace.defaultRepositoryId,
+  );
+  if (preferredIndex <= 0) return readable;
+  return [
+    readable[preferredIndex]!,
+    ...readable.slice(0, preferredIndex),
+    ...readable.slice(preferredIndex + 1),
+  ];
 }
 
 export async function createRepository(
@@ -113,10 +128,7 @@ export async function createRepository(
   db: PrismaExecutor = prisma,
 ): Promise<RepositorySummary> {
   const input = createRepositorySchema.parse(rawInput);
-  await requireWorkspaceMembership(db, actorUserId, workspaceId, [
-    "OWNER",
-    "ADMIN",
-  ]);
+  await requireWorkspaceMembership(db, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
 
   const fullName = buildFullName(input.owner, input.name);
 
@@ -144,6 +156,7 @@ export async function createRepository(
       fullName: repo.fullName,
       defaultBranch: repo.defaultBranch,
       visibility: repo.visibility,
+      aiExcluded: repo.aiExcluded,
       indexingStatus: repo.indexingStatus,
       currentRevisionId: repo.currentRevisionId,
       lastIndexedAt: repo.lastIndexedAt,
@@ -215,6 +228,7 @@ export async function getRepositoryForWorkspace(
     fullName: repo.fullName,
     defaultBranch: repo.defaultBranch,
     visibility: repo.visibility,
+    aiExcluded: repo.aiExcluded,
     indexingStatus: repo.indexingStatus,
     currentRevisionId: repo.currentRevisionId,
     lastIndexedAt: repo.lastIndexedAt,
@@ -239,10 +253,7 @@ export async function updateRepository(
 
   try {
     return await db.$transaction(async (tx) => {
-      await requireWorkspaceMembership(tx, actorUserId, workspaceId, [
-        "OWNER",
-        "ADMIN",
-      ]);
+      await requireWorkspaceMembership(tx, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
 
       const existing = await tx.repository.findUnique({
         where: {
@@ -310,6 +321,7 @@ export async function updateRepository(
         fullName: updated.fullName,
         defaultBranch: updated.defaultBranch,
         visibility: updated.visibility,
+        aiExcluded: updated.aiExcluded,
         indexingStatus: updated.indexingStatus,
         currentRevisionId: updated.currentRevisionId,
         lastIndexedAt: updated.lastIndexedAt,
@@ -341,10 +353,7 @@ export async function deleteRepository(
   db: typeof prisma = prisma,
 ): Promise<{ deletedId: string }> {
   await db.$transaction(async (tx) => {
-    await requireWorkspaceMembership(tx, actorUserId, workspaceId, [
-      "OWNER",
-      "ADMIN",
-    ]);
+    await requireWorkspaceMembership(tx, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
 
     const existing = await tx.repository.findUnique({
       where: {

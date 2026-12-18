@@ -623,17 +623,39 @@ export async function getRepositoryEvolutionCommit(
   const token = await getGitHubAccessTokenForUser(actorUserId);
   const detail = await getCachedDetail(actorUserId, repositoryId, repository, row.sha, token);
   await ensureSymbols(row, token, repository);
-  const [freshRow, impacts, summary] = await Promise.all([
+  const [freshRow, impacts] = await Promise.all([
     getCommitRow(repositoryId, row.sha),
     investigationImpacts(repositoryId, row.sha, row.files.map((file) => ({ path: file.path, moduleName: file.moduleName })), detail, token, repository),
-    ensureSummary(actorUserId, row, detail),
   ]);
   if (!freshRow) throw new ServiceError("NOT_FOUND", 404, "Commit not found.");
   const base = mapCommit(freshRow);
   const preferredImpact = impacts.find((impact) => impact.status === "EVIDENCE_CHANGED") ?? impacts.find((impact) => impact.status === "MAY_BE_AFFECTED");
   const preferredCitation = preferredImpact?.citeId ? await prisma.investigationCitation.findUnique({ where: { id: preferredImpact.citeId }, select: { filePath: true, startLine: true, endLine: true } }) : null;
   const diff = relevantDiff(detail.files, preferredCitation?.filePath ?? null, preferredCitation ? { startLine: preferredCitation.startLine, endLine: preferredCitation.endLine } : null);
-  return { ...base, summary: summary.text, summaryKind: summary.kind, impacts, diff };
+  const summary = deterministicSummary({ ...detail, filesChangedCount: detail.files.length });
+  return { ...base, summary, summaryKind: "DETERMINISTIC", impacts, diff };
+}
+
+export async function generateRepositoryEvolutionCommitSummary(
+  actorUserId: string,
+  workspaceId: string,
+  repositoryId: string,
+  sha: string,
+  options: { authorization?: Parameters<typeof requireReadableEvolutionRepository>[3] } = {},
+): Promise<{ readonly sha: string; readonly summary: string; readonly summaryKind: "AI" | "DETERMINISTIC" }> {
+  const repository = await requireReadableEvolutionRepository(actorUserId, workspaceId, repositoryId, options.authorization);
+  if (!repository.workspace.aiInvestigationsEnabled) {
+    throw new ServiceError("FORBIDDEN", 403, "AI Investigations are turned off for this workspace. Saved reports stay readable; new investigations and follow-ups are paused.");
+  }
+  if (repository.aiExcluded) {
+    throw new ServiceError("FORBIDDEN", 403, "This repository is excluded from AI Investigations.");
+  }
+  const row = await getCommitRow(repositoryId, sha);
+  if (!row) throw new ServiceError("NOT_FOUND", 404, "Commit not found.");
+  const token = await getGitHubAccessTokenForUser(actorUserId);
+  const detail = await getCachedDetail(actorUserId, repositoryId, repository, row.sha, token);
+  const summary = await ensureSummary(actorUserId, row, detail);
+  return { sha: row.sha, summary: summary.text, summaryKind: summary.kind };
 }
 
 export async function getRepositoryEvolutionDiff(
