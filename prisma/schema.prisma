@@ -46,6 +46,19 @@ enum IndexingStatus {
   FAILED
 }
 
+enum RepositoryIndexJobKind {
+  MANUAL
+  WORKSPACE_REINDEX
+  AUTO_UPDATE
+}
+
+enum RepositoryIndexJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
 enum GraphNodeKind {
   FILE
   MODULE
@@ -137,10 +150,12 @@ model User {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
-  memberships    WorkspaceMember[]
-  investigations Investigation[]
-  sessions       Session[]
-  accounts       Account[]
+  memberships      WorkspaceMember[]
+  investigations   Investigation[]
+  sessions         Session[]
+  accounts         Account[]
+  syncRepositories Repository[]         @relation("RepositorySyncUser")
+  indexingJobs     RepositoryIndexJob[] @relation("IndexingJobRequester")
 }
 
 model Session {
@@ -198,14 +213,19 @@ model Workspace {
   defaultLandingPage      WorkspaceLandingPage @default(OVERVIEW)
   defaultRepositoryId     String?
   aiInvestigationsEnabled Boolean              @default(true)
+  autoIndexOnNewCommit    Boolean              @default(true)
+  skipBuiltIns            Boolean              @default(true)
+  exclusionPatterns       String               @default("")
+  historyRetentionDays    Int                  @default(90)
   createdAt               DateTime             @default(now())
   updatedAt               DateTime             @updatedAt
 
   members           WorkspaceMember[]
-  repositories      Repository[]        @relation("WorkspaceRepositories")
-  defaultRepository Repository?         @relation("WorkspaceDefaultRepository", fields: [defaultRepositoryId, id], references: [id, workspaceId], onDelete: Restrict)
+  repositories      Repository[]         @relation("WorkspaceRepositories")
+  defaultRepository Repository?          @relation("WorkspaceDefaultRepository", fields: [defaultRepositoryId, id], references: [id, workspaceId], onDelete: Restrict)
   investigations    Investigation[]
   auditLog          WorkspaceAuditLog[]
+  indexingJobs      RepositoryIndexJob[]
 
   @@unique([defaultRepositoryId, id])
 }
@@ -247,24 +267,31 @@ model WorkspaceMember {
 // ============================================================================
 
 model Repository {
-  id                  String               @id @default(cuid())
-  workspaceId         String
-  aiExcluded          Boolean              @default(false)
-  provider            RepositoryProvider   @default(GITHUB)
-  externalId          String?
-  owner               String
-  name                String
-  fullName            String
-  defaultBranch       String               @default("main")
-  visibility          RepositoryVisibility @default(PRIVATE)
-  indexingStatus      IndexingStatus       @default(PENDING)
-  indexingHeartbeatAt DateTime?
-  currentRevisionId   String?
-  lastIndexedAt       DateTime?
-  contentIndexedAt    DateTime?
-  contentCommitSha    String?
-  createdAt           DateTime             @default(now())
-  updatedAt           DateTime             @updatedAt
+  id                        String               @id @default(cuid())
+  workspaceId               String
+  aiExcluded                Boolean              @default(false)
+  trackedBranchOverride     String?
+  autoIndexOverride         Boolean?
+  exclusionPatternsOverride String?
+  syncUserId                String?
+  headEtag                  String?
+  lastCheckedHeadSha        String?
+  lastHeadCheckAt           DateTime?
+  provider                  RepositoryProvider   @default(GITHUB)
+  externalId                String?
+  owner                     String
+  name                      String
+  fullName                  String
+  defaultBranch             String               @default("main")
+  visibility                RepositoryVisibility @default(PRIVATE)
+  indexingStatus            IndexingStatus       @default(PENDING)
+  indexingHeartbeatAt       DateTime?
+  currentRevisionId         String?
+  lastIndexedAt             DateTime?
+  contentIndexedAt          DateTime?
+  contentCommitSha          String?
+  createdAt                 DateTime             @default(now())
+  updatedAt                 DateTime             @updatedAt
 
   workspace           Workspace             @relation("WorkspaceRepositories", fields: [workspaceId], references: [id], onDelete: Restrict)
   defaultForWorkspace Workspace?            @relation("WorkspaceDefaultRepository")
@@ -278,6 +305,8 @@ model Repository {
   graphEdges          GraphEdge[]
   graphSnapshots      GraphSnapshot[]
   investigations      Investigation[]
+  syncUser            User?                 @relation("RepositorySyncUser", fields: [syncUserId], references: [id], onDelete: SetNull)
+  indexingJobs        RepositoryIndexJob[]
 
   @@unique([id, workspaceId])
   @@unique([currentRevisionId, id])
@@ -285,6 +314,32 @@ model Repository {
   @@unique([workspaceId, provider, externalId])
   @@index([workspaceId, indexingStatus])
   @@index([fullName])
+  @@index([syncUserId])
+}
+
+model RepositoryIndexJob {
+  id                String                   @id @default(cuid())
+  workspaceId       String
+  repositoryId      String
+  requestedByUserId String?
+  batchId           String?
+  kind              RepositoryIndexJobKind
+  status            RepositoryIndexJobStatus @default(PENDING)
+  attemptCount      Int                      @default(0)
+  availableAt       DateTime                 @default(now())
+  startedAt         DateTime?
+  completedAt       DateTime?
+  lastError         String?
+  createdAt         DateTime                 @default(now())
+  updatedAt         DateTime                 @updatedAt
+
+  workspace   Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  repository  Repository @relation(fields: [repositoryId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  requestedBy User?      @relation("IndexingJobRequester", fields: [requestedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([status, availableAt])
+  @@index([workspaceId, batchId, status])
+  @@index([repositoryId, createdAt])
 }
 
 model RepositoryRevision {

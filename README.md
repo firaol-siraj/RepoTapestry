@@ -1,5 +1,13 @@
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
+## Setup and migrations
+
+Set `DATABASE_URL` to a PostgreSQL database, then apply the checked-in schema changes with `npx prisma migrate deploy`. For local development, run this command again after pulling migrations before opening authenticated dashboard pages. The app checks migration status in development and shows this command when migrations are pending.
+
+## Scheduled indexing and retention
+
+Configure a deployment scheduler to send `POST /api/internal/indexing-maintenance` with `Authorization: Bearer $INDEXING_MAINTENANCE_SECRET`. Run it at least once every five minutes. The endpoint performs bounded ETag-based checks using each repository's assigned GitHub OAuth account, processes queued re-index jobs, enforces workspace history retention, and retries snapshot-file cleanup. No in-process scheduler runs these tasks.
+
 ## Getting Started
 
 First, run the development server:

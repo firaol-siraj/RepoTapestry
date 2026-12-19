@@ -14,7 +14,7 @@ import type {
   SourceDiscoveryOptions,
 } from "@/lib/validation/git-checkout";
 import {
-  isBuiltInAiExcludedPath,
+  isAiExcludedFile,
   MAX_INDEXED_TEXT_FILE_BYTES,
 } from "@/lib/indexing/file-exclusions";
 
@@ -24,8 +24,14 @@ export interface CheckoutAndParseOptions {
   readonly deps?: GitCheckoutDeps;
 }
 
-function isEligibleSearchFile(filePath: string, byteSize: number): boolean {
-  return byteSize <= MAX_INDEXED_TEXT_FILE_BYTES && !isBuiltInAiExcludedPath(filePath);
+function isEligibleSearchFile(
+  filePath: string,
+  byteSize: number,
+  options: Partial<SourceDiscoveryOptions>,
+): boolean {
+  const skipBuiltIns = options.skipBuiltIns ?? true;
+  const patterns = (options.exclusionPatterns ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  return !isAiExcludedFile(filePath, byteSize, patterns, skipBuiltIns);
 }
 
 /**
@@ -48,12 +54,15 @@ export async function checkoutAndParseRepository(
       );
       const discovery = await discoverSourceFiles(
         checkoutDir,
-        options.discovery ?? {},
+        {
+          ...options.discovery,
+          maxFileSizeBytes: Math.min(options.discovery?.maxFileSizeBytes ?? MAX_INDEXED_TEXT_FILE_BYTES, MAX_INDEXED_TEXT_FILE_BYTES),
+        },
       );
       const parsed = parseTypeScriptFiles(discovery.files);
       const graph = normalizeParsedGraph(parsed.nodes, parsed.edges);
       const searchFiles = discovery.files
-        .filter((file) => isEligibleSearchFile(file.relativePath, file.byteSize))
+        .filter((file) => isEligibleSearchFile(file.relativePath, file.byteSize, options.discovery ?? {}))
         .map((file) => ({
           filePath: file.relativePath,
           language: file.language,

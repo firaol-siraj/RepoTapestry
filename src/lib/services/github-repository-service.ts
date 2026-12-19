@@ -95,6 +95,7 @@ export async function importGitHubRepositoryToWorkspace(
     const repo = await db.repository.create({
       data: {
         workspaceId,
+        syncUserId: actorUserId,
         provider: "GITHUB",
         externalId: remoteRepo.externalId,
         owner: remoteRepo.owner,

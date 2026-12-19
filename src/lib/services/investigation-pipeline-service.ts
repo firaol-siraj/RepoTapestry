@@ -610,7 +610,7 @@ export async function runInvestigationPipeline(
   try {
     const run = await db.investigation.findUnique({
       where: { id: investigationId },
-      select: { repositoryId: true, revisionId: true, commitSha: true, status: true },
+      select: { repositoryId: true, workspaceId: true, revisionId: true, commitSha: true, status: true },
     });
     if (!run || run.repositoryId !== repositoryId || run.status === "CANCELLED") return;
 
@@ -618,7 +618,11 @@ export async function runInvestigationPipeline(
     // can be excluded after the request is queued but before this worker runs.
     const repository = await db.repository.findUnique({
       where: { id: repositoryId },
-      select: { aiExcluded: true },
+      select: {
+        aiExcluded: true,
+        exclusionPatternsOverride: true,
+        workspace: { select: { exclusionPatterns: true, skipBuiltIns: true } },
+      },
     });
     if (!repository || repository.aiExcluded) {
       const message = repository ? AI_REPOSITORY_EXCLUDED_MESSAGE : "Repository not found.";
@@ -678,10 +682,12 @@ export async function runInvestigationPipeline(
     const promptSnippets: string[] = [];
     let totalLines = 0;
     let totalBytes = 0;
+    const effectivePatterns = (repository.exclusionPatternsOverride ?? repository.workspace?.exclusionPatterns ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const skipBuiltIns = repository.workspace?.skipBuiltIns ?? true;
 
     for (const file of files) {
       if (filesByPath.size >= MAX_RETRIEVED_FILES) break;
-      if (isAiExcludedFile(file.filePath, Buffer.byteLength(file.content, "utf8"))) continue;
+      if (isAiExcludedFile(file.filePath, Buffer.byteLength(file.content, "utf8"), effectivePatterns, skipBuiltIns)) continue;
       const lines = file.content.split(/\r?\n/);
       if (totalLines + lines.length > MAX_RETRIEVED_LINES) continue;
       if (totalBytes + Buffer.byteLength(file.content, "utf8") > MAX_RETRIEVED_BYTES) continue;

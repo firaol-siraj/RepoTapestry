@@ -17,7 +17,7 @@ const inertSettingsLinks = [
   { label: "Security", icon: Shield },
 ] as const;
 
-export type SettingsPageKey = "general" | "ai-data";
+export type SettingsPageKey = "general" | "ai-data" | "indexing";
 
 export function SettingsSubnav({
   previewHref,
@@ -31,9 +31,11 @@ export function SettingsSubnav({
   const links = {
     general: workspaceId ? `/dashboard/settings?workspace=${encodeURIComponent(workspaceId)}` : "/dashboard/settings",
     "ai-data": workspaceId ? `/dashboard/settings/ai-data?workspace=${encodeURIComponent(workspaceId)}` : "/dashboard/settings/ai-data",
+    indexing: workspaceId ? `/dashboard/settings/indexing?workspace=${encodeURIComponent(workspaceId)}` : "/dashboard/settings/indexing",
   };
   const generalHref = previewHref.includes("/preview") ? "/dashboard/settings/preview" : links.general;
   const aiDataHref = previewHref.includes("/preview") ? "/dashboard/settings/preview/ai-data" : links["ai-data"];
+  const indexingHref = previewHref.includes("/preview") ? "/dashboard/settings/preview/indexing" : links.indexing;
   return (
     <aside className="settings-subnav w-full shrink-0 border-b border-settings-outline bg-settings-canvas px-4 py-2 lg:w-[220px] lg:border-r lg:border-b-0 lg:px-4 lg:py-6">
       <nav aria-label="Settings" className="flex gap-5 overflow-x-auto lg:flex-col lg:gap-6">
@@ -49,7 +51,7 @@ export function SettingsSubnav({
             <SlidersHorizontal aria-hidden="true" className={`h-3.5 w-3.5 ${active === "general" ? "text-settings-accent" : ""}`} />
             General
           </a>
-          {inertSettingsLinks.slice(0, 3).map(({ label, icon: Icon }) => (
+          {inertSettingsLinks.slice(0, 2).map(({ label, icon: Icon }) => (
             <span
               key={label}
               aria-disabled="true"
@@ -60,6 +62,10 @@ export function SettingsSubnav({
               {label}
             </span>
           ))}
+          <a href={indexingHref} aria-current={active === "indexing" ? "page" : undefined} className={`settings-nav-link flex min-h-8 items-center gap-2 rounded-md border px-2 text-[12px] leading-4 font-medium ${active === "indexing" ? "border-settings-outline bg-settings-surface text-settings-ink" : "border-transparent text-settings-muted hover:bg-settings-hover"}`}>
+            <Activity aria-hidden="true" className={`h-3.5 w-3.5 ${active === "indexing" ? "text-settings-accent" : ""}`} />
+            Indexing
+          </a>
           <a
             href={aiDataHref}
             aria-current={active === "ai-data" ? "page" : undefined}
@@ -105,7 +111,7 @@ export function SettingsContentLayout({
   return (
     <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
       <SettingsSubnav previewHref={previewHref} active={active} workspaceId={workspaceId} />
-      <main className="settings-scroll min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-6 lg:px-8">
+      <main className="settings-scroll min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-6 lg:px-8 lg:py-8">
         {children}
       </main>
     </div>

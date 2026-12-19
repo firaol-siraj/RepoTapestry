@@ -10,6 +10,8 @@
     "visual:evolution": "node scripts/evolution-visual.mjs",
     "smoke:evolution": "node scripts/evolution-smoke.mjs",
     "verify:evolution": "node scripts/evolution-verification.mjs",
+    "smoke:indexing": "node scripts/settings-indexing-smoke.mjs",
+    "visual:indexing": "node scripts/settings-indexing-smoke.mjs",
     "test": "DATABASE_URL=postgresql://test:test@localhost:5432/repotapestry_test tsx --conditions=react-server --test tests/*.test.ts",
     "test:pg": "tsx --conditions=react-server --test tests/postgres/*.test.ts"
   },
@@ -19,6 +21,7 @@
     "better-auth": "^1.7.30",
     "dotenv": "^18.0.10",
     "framer-motion": "^15.0.2",
+    "ignore": "^5.3.2",
     "lucide-react": "^1.91.0",
     "next": "16.5.1",
     "pg": "^8.23.1",

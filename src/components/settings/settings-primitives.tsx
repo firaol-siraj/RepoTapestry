@@ -7,7 +7,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { Info, X } from "lucide-react";
+import { Info, TriangleAlert, X } from "lucide-react";
 
 export function SettingsToggle({
   id,
@@ -69,10 +69,11 @@ export function SettingsBanner({
   const tones = tone === "amber"
     ? "border-settings-banner-amber-outline bg-settings-banner-amber text-settings-banner-amber-ink"
     : "border-settings-banner-indigo-outline bg-settings-banner-indigo text-settings-banner-indigo-ink";
+  const BannerIcon = tone === "amber" ? TriangleAlert : Info;
   return (
     <div role="status" className={`settings-banner flex items-center justify-between gap-3 rounded-md border px-4 py-2 text-[13px] leading-[18px] ${tones}`}>
       <div className="flex min-w-0 items-start gap-2">
-        <Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" />
+        <BannerIcon aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" />
         <div>{children}</div>
       </div>
       {action ? <div className="shrink-0">{action}</div> : null}
