@@ -20,6 +20,13 @@ enum WorkspaceRole {
   MEMBER
 }
 
+enum WorkspaceInvitationStatus {
+  PENDING
+  EXPIRED
+  REVOKED
+  ACCEPTED
+}
+
 enum WorkspaceLandingPage {
   OVERVIEW
   REPOSITORIES
@@ -150,12 +157,13 @@ model User {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
-  memberships      WorkspaceMember[]
-  investigations   Investigation[]
-  sessions         Session[]
-  accounts         Account[]
-  syncRepositories Repository[]         @relation("RepositorySyncUser")
-  indexingJobs     RepositoryIndexJob[] @relation("IndexingJobRequester")
+  memberships          WorkspaceMember[]
+  investigations       Investigation[]
+  sessions             Session[]
+  accounts             Account[]
+  syncRepositories     Repository[]          @relation("RepositorySyncUser")
+  indexingJobs         RepositoryIndexJob[]  @relation("IndexingJobRequester")
+  workspaceInvitations WorkspaceInvitation[] @relation("WorkspaceInvitationInviter")
 }
 
 model Session {
@@ -221,11 +229,14 @@ model Workspace {
   updatedAt               DateTime             @updatedAt
 
   members           WorkspaceMember[]
-  repositories      Repository[]         @relation("WorkspaceRepositories")
-  defaultRepository Repository?          @relation("WorkspaceDefaultRepository", fields: [defaultRepositoryId, id], references: [id, workspaceId], onDelete: Restrict)
+  repositories      Repository[]                @relation("WorkspaceRepositories")
+  defaultRepository Repository?                 @relation("WorkspaceDefaultRepository", fields: [defaultRepositoryId, id], references: [id, workspaceId], onDelete: Restrict)
   investigations    Investigation[]
   auditLog          WorkspaceAuditLog[]
   indexingJobs      RepositoryIndexJob[]
+  githubDisconnects WorkspaceGitHubDisconnect[]
+  invitations       WorkspaceInvitation[]
+  invitationActions WorkspaceInvitationAction[]
 
   @@unique([defaultRepositoryId, id])
 }
@@ -247,12 +258,13 @@ model WorkspaceAuditLog {
 // Enforced transactionally in application code on workspace creation,
 // ownership transfer, role demotion, and member removal.
 model WorkspaceMember {
-  id          String        @id @default(cuid())
-  workspaceId String
-  userId      String
-  role        WorkspaceRole @default(MEMBER)
-  createdAt   DateTime      @default(now())
-  updatedAt   DateTime      @updatedAt
+  id           String        @id @default(cuid())
+  workspaceId  String
+  userId       String
+  role         WorkspaceRole @default(MEMBER)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  lastActiveAt DateTime?
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -260,6 +272,45 @@ model WorkspaceMember {
   @@unique([workspaceId, userId])
   @@index([userId])
   @@index([workspaceId, role])
+}
+
+model WorkspaceInvitation {
+  id               String                    @id @default(cuid())
+  workspaceId      String
+  emailNormalized  String
+  role             WorkspaceRole             @default(MEMBER)
+  tokenHash        String                    @unique
+  status           WorkspaceInvitationStatus @default(PENDING)
+  expiresAt        DateTime
+  invitedById      String?
+  createdAt        DateTime                  @default(now())
+  acceptedAt       DateTime?
+  revokedAt        DateTime?
+  emailDeliveredAt DateTime?
+
+  workspace Workspace                   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  invitedBy User?                       @relation("WorkspaceInvitationInviter", fields: [invitedById], references: [id], onDelete: SetNull)
+  actions   WorkspaceInvitationAction[]
+
+  @@index([workspaceId, status, createdAt])
+  @@index([emailNormalized, createdAt])
+  @@index([expiresAt, status])
+}
+
+// This stores only an email hash and timestamps for rate limiting. It never stores
+// invitation URLs, tokens, or email content.
+model WorkspaceInvitationAction {
+  id           String   @id @default(cuid())
+  workspaceId  String
+  invitationId String
+  emailHash    String
+  createdAt    DateTime @default(now())
+
+  workspace  Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  invitation WorkspaceInvitation @relation(fields: [invitationId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
+  @@index([emailHash, createdAt])
 }
 
 // ============================================================================
@@ -616,38 +667,54 @@ model WorkspaceSnapshotCleanupTask {
   @@index([completedAt, nextAttemptAt])
 }
 
+model WorkspaceGitHubDisconnect {
+  id                String    @id @default(cuid())
+  workspaceId       String
+  requestedByUserId String
+  requestedAt       DateTime  @default(now())
+  deleteAfter       DateTime
+  canceledAt        DateTime?
+  completedAt       DateTime?
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, requestedAt])
+  @@index([deleteAfter, canceledAt, completedAt])
+}
+
 // ============================================================================
 // 5. AI Investigations
 // ============================================================================
 
 model Investigation {
-  id                 String              @id @default(cuid())
-  workspaceId        String
-  repositoryId       String
-  revisionId         String?
-  createdById        String
-  parentId           String?
-  title              String
-  scope              String?
-  branch             String?
-  commitSha          String?
-  idempotencyKey     String?
-  status             InvestigationStatus @default(OPEN)
-  stage              String              @default("queued")
-  retrievedFileCount Int                 @default(0)
-  retrievedLineCount Int                 @default(0)
-  modelProvider      String?
-  modelName          String?
-  inputTokens        Int?
-  outputTokens       Int?
-  errorMessage       String?
-  shortAnswer        Json?
-  suggestedFollowUps Json?
-  searchesRun        Json?
-  droppedClaims      Json?
-  evidenceChanged    Boolean             @default(false)
-  createdAt          DateTime            @default(now())
-  updatedAt          DateTime            @updatedAt
+  id                         String              @id @default(cuid())
+  workspaceId                String
+  repositoryId               String
+  revisionId                 String?
+  createdById                String
+  parentId                   String?
+  title                      String
+  scope                      String?
+  branch                     String?
+  commitSha                  String?
+  idempotencyKey             String?
+  status                     InvestigationStatus @default(OPEN)
+  stage                      String              @default("queued")
+  retrievedFileCount         Int                 @default(0)
+  retrievedLineCount         Int                 @default(0)
+  modelProvider              String?
+  modelName                  String?
+  inputTokens                Int?
+  outputTokens               Int?
+  errorMessage               String?
+  shortAnswer                Json?
+  suggestedFollowUps         Json?
+  searchesRun                Json?
+  droppedClaims              Json?
+  evidenceChanged            Boolean             @default(false)
+  creatorMembershipRemovedAt DateTime?
+  createdAt                  DateTime            @default(now())
+  updatedAt                  DateTime            @updatedAt
 
   workspace  Workspace               @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   repository Repository              @relation(fields: [repositoryId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
