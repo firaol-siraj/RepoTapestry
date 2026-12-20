@@ -14,6 +14,8 @@
     "visual:indexing": "node scripts/settings-indexing-smoke.mjs",
     "visual:settings-github": "node scripts/settings-github-visual.mjs",
     "visual:settings-members": "node scripts/settings-members-visual.mjs",
+    "visual:settings-profile": "node scripts/settings-profile-visual.mjs",
+    "visual:settings-security": "node scripts/settings-security-visual.mjs",
     "e2e:settings-members": "node scripts/settings-members-e2e.mjs",
     "test": "DATABASE_URL=postgresql://test:test@localhost:5432/repotapestry_test tsx --conditions=react-server --test tests/*.test.ts",
     "test:pg": "tsx --conditions=react-server --test tests/postgres/*.test.ts"
