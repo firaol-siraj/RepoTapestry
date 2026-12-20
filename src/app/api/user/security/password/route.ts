@@ -4,6 +4,7 @@ import { getAuth } from "@/lib/auth";
 import { getCurrentSession } from "@/lib/auth-session";
 import { ServiceError, toHttpErrorResponse } from "@/lib/services/errors";
 import { recordAuthEvent } from "@/lib/services/account-security-service";
+import { validatePassword } from "@/lib/auth/password-policy";
 import { createInvitationEmailSender } from "@/lib/services/invitation-email-service";
 import {
   assertPasswordChangeNotLocked,
@@ -13,7 +14,7 @@ import {
 
 const passwordChangeSchema = z.object({
   currentPassword: z.string().min(1, "Enter your current password.").max(128),
-  newPassword: z.string().min(8, "Use at least 8 characters.").max(128, "Use 128 characters or fewer."),
+  newPassword: z.string().min(8, "Use at least 8 characters.").max(128, "Use 128 characters or fewer.").refine((value) => validatePassword(value) === null, { message: "Use at least 8 characters, one uppercase letter and one number, and avoid common passwords." }),
 }).strict();
 
 function authErrorCode(payload: unknown): string | null {

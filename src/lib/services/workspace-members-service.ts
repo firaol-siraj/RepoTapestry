@@ -55,6 +55,17 @@ export function generateWorkspaceInvitationToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
+/** Returns only the invited address for a valid bearer token, to prefill auth forms. */
+export async function getWorkspaceInvitationEmailByToken(token: string, db: typeof prisma = prisma): Promise<string | null> {
+  if (token.length < 32 || token.length > 128) return null;
+  const invitation = await db.workspaceInvitation.findUnique({
+    where: { tokenHash: hashWorkspaceInvitationToken(token) },
+    select: { emailNormalized: true, status: true, expiresAt: true },
+  });
+  if (!invitation || invitation.status !== "PENDING" || invitation.expiresAt <= new Date()) return null;
+  return invitation.emailNormalized;
+}
+
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (character) => `\\${character}`);
 }

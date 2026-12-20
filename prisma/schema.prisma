@@ -145,6 +145,7 @@ enum EvolutionDataStatus {
 }
 
 enum AuthEventType {
+  ACCOUNT_CREATED
   SIGNED_IN_EMAIL
   SIGNED_IN_GITHUB
   PASSWORD_CHANGED

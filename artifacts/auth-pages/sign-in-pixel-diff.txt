@@ -1,0 +1,2 @@
+mean absolute channel difference (0–255): 6.049
+reference crop: {"left":12,"top":12,"width":1174,"height":734}

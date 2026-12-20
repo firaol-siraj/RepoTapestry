@@ -6,8 +6,9 @@ import { DashboardHeader, DashboardSearchDialog, type DashboardUser } from "@/co
 import { DashboardSidebar } from "@/components/dashboard/dashboard-sidebar";
 import { SettingsContentLayout } from "@/components/settings/settings-layout";
 import { SettingsActionModal, SettingsToast } from "@/components/settings/settings-primitives";
+import { validatePassword } from "@/lib/auth/password-policy";
 
-export type SecurityEventType = "SIGNED_IN_EMAIL" | "SIGNED_IN_GITHUB" | "PASSWORD_CHANGED" | "SESSION_REVOKED" | "OTHER_SESSIONS_REVOKED";
+export type SecurityEventType = "ACCOUNT_CREATED" | "SIGNED_IN_EMAIL" | "SIGNED_IN_GITHUB" | "PASSWORD_CHANGED" | "SESSION_REVOKED" | "OTHER_SESSIONS_REVOKED";
 
 export interface SecuritySessionView {
   id: string;
@@ -58,6 +59,7 @@ function relativeTime(value: string): string {
 
 function eventTitle(type: SecurityEventType): string {
   switch (type) {
+    case "ACCOUNT_CREATED": return "Account created";
     case "SIGNED_IN_EMAIL": return "Signed in with email and password";
     case "SIGNED_IN_GITHUB": return "Signed in with GitHub";
     case "PASSWORD_CHANGED": return "Password changed";
@@ -130,8 +132,9 @@ export function SettingsSecurityPage({
   async function changePassword(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setPasswordError("");
-    if (newPassword.length < 8 || newPassword.length > 128) {
-      setPasswordError("Use a password between 8 and 128 characters.");
+    const policyError = validatePassword(newPassword);
+    if (policyError) {
+      setPasswordError(policyError);
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -268,7 +271,7 @@ export function SettingsSecurityPage({
 
       <SettingsActionModal open={showPassword} title="Change password" onClose={() => { if (!passwordBusy) setShowPassword(false); }} footer={null}>
         <form onSubmit={changePassword} className="flex flex-col gap-4">
-          <p className="text-[13px] leading-[18px] text-settings-muted">Enter your current password, then choose a new password between 8 and 128 characters. Other signed-in devices will be signed out after the change.</p>
+          <p className="text-[13px] leading-[18px] text-settings-muted">Enter your current password, then choose a password with 8–128 characters, one uppercase letter and one number. Avoid common passwords. Other signed-in devices will be signed out after the change.</p>
           <label className="flex flex-col gap-1 text-[13px] leading-[18px] font-medium text-settings-ink">Current password<input autoComplete="current-password" type="password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} required maxLength={128} className="settings-field min-h-10 rounded-md border border-settings-outline bg-settings-surface px-3 text-[13px] leading-[18px] font-normal" /></label>
           <label className="flex flex-col gap-1 text-[13px] leading-[18px] font-medium text-settings-ink">New password<input autoComplete="new-password" type="password" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} required minLength={8} maxLength={128} className="settings-field min-h-10 rounded-md border border-settings-outline bg-settings-surface px-3 text-[13px] leading-[18px] font-normal" /></label>
           <label className="flex flex-col gap-1 text-[13px] leading-[18px] font-medium text-settings-ink">Confirm new password<input autoComplete="new-password" type="password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} required minLength={8} maxLength={128} className="settings-field min-h-10 rounded-md border border-settings-outline bg-settings-surface px-3 text-[13px] leading-[18px] font-normal" /></label>

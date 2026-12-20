@@ -33,7 +33,7 @@ export function proxy(request: NextRequest) {
     !developmentFixturePreview
   ) {
     const signInUrl = new URL("/sign-in", request.url);
-    signInUrl.searchParams.set("callbackUrl", `${pathname}${search}`);
+    signInUrl.searchParams.set("next", `${pathname}${search}`);
     return NextResponse.redirect(signInUrl);
   }
 
