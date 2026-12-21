@@ -70,6 +70,7 @@ async function AuthenticatedDashboardContent({ searchParams }: DashboardPageProp
     listWorkspacesForUser(session.user.id),
   ]);
   const selectedWorkspace = workspaces.find((workspace) => workspace.id === params.workspace) ?? workspaces[0] ?? null;
+  if (!selectedWorkspace) redirect("/workspaces");
   if (selectedWorkspace && selectedWorkspace.defaultLandingPage !== "OVERVIEW") {
     const landingPath = {
       REPOSITORIES: "/dashboard/repositories",
@@ -94,7 +95,7 @@ async function AuthenticatedDashboardContent({ searchParams }: DashboardPageProp
         ? "failed"
         : repository.indexingStatus === "PENDING"
           ? "pending"
-          : repository.graphAlignment === "mismatched"
+          : repository.isOutOfDate
             ? "out-of-date"
             : "ready";
     return {

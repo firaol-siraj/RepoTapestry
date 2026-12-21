@@ -29,11 +29,14 @@ export interface RepositoryAccessDeps {
   readonly githubClient?: GitHubClient;
   readonly now?: () => number;
   readonly skipCache?: boolean;
+  /** Return only fresh per-user decisions already present in this process. */
+  readonly cacheOnly?: boolean;
 }
 
 export interface FilterReadableResult<T extends RepositoryAccessSubject> {
   readonly repositories: T[];
   readonly githubAccessRevoked: boolean;
+  readonly cacheComplete: boolean;
 }
 
 export function clearRepositoryAccessCache(userId?: string): void {
@@ -61,6 +64,9 @@ export async function canUserReadRepository(
     const cached = accessCache.get(cacheKey);
     if (cached && cached.expiresAt > now()) {
       return { allowed: cached.allowed, revoked: cached.revoked };
+    }
+    if (deps.cacheOnly) {
+      return { allowed: false, revoked: false };
     }
   }
 
@@ -126,8 +132,14 @@ export async function filterReadableRepositoriesForUser<
   deps: RepositoryAccessDeps = {},
 ): Promise<FilterReadableResult<T>> {
   if (!repositories.length) {
-    return { repositories: [], githubAccessRevoked: false };
+    return { repositories: [], githubAccessRevoked: false, cacheComplete: true };
   }
+
+  const now = deps.now ?? Date.now;
+  const cacheComplete = !deps.cacheOnly || repositories.every((repository) => {
+    const entry = accessCache.get(`${actorUserId}:${repository.fullName.toLowerCase()}`);
+    return Boolean(entry && entry.expiresAt > now());
+  });
 
   const checks = await Promise.all(
     repositories.map(async (repo) => ({
@@ -147,5 +159,5 @@ export async function filterReadableRepositoriesForUser<
     }
   }
 
-  return { repositories: readable, githubAccessRevoked };
+  return { repositories: readable, githubAccessRevoked, cacheComplete };
 }

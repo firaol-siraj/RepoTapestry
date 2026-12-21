@@ -369,24 +369,75 @@ export async function revokeWorkspaceInvitation(actorUserId: string, workspaceId
   return { revoked: true };
 }
 
-export async function acceptWorkspaceInvitation(actorUserId: string, token: string, db: typeof prisma = prisma) {
-  if (typeof token !== "string" || token.length < 32 || token.length > 128) throw new ServiceError("NOT_FOUND", 404, "This invitation could not be accepted.");
-  const invitation = await db.workspaceInvitation.findUnique({ where: { tokenHash: hashWorkspaceInvitationToken(token) }, include: { workspace: { select: { id: true, slug: true, defaultLandingPage: true } } } });
-  if (!invitation || invitation.status !== "PENDING" || invitation.expiresAt <= new Date()) throw new ServiceError("NOT_FOUND", 404, "This invitation could not be accepted.");
+const INVITATION_UNAVAILABLE = "This invitation is no longer available";
+
+async function acceptWorkspaceInvitationRecord(
+  actorUserId: string,
+  invitationId: string,
+  expectedTokenHash: string | null,
+  db: typeof prisma,
+) {
   const user = await db.user.findUnique({ where: { id: actorUserId }, select: { id: true, email: true, emailVerified: true } });
-  if (!user || normalizedEmail(user.email) !== invitation.emailNormalized) throw new ServiceError("BAD_REQUEST", 400, "This invitation could not be accepted.");
+  if (!user) throw new ServiceError("NOT_FOUND", 404, INVITATION_UNAVAILABLE);
   const now = new Date();
-  await db.$transaction(async (tx) => {
-    const claimed = await tx.workspaceInvitation.updateMany({
-      where: { id: invitation.id, tokenHash: invitation.tokenHash, status: "PENDING", expiresAt: { gt: now } },
-      data: { status: "ACCEPTED", acceptedAt: now },
+
+  return db.$transaction(async (tx) => {
+    // Serialize accepts for a single invitation, including simultaneous requests from two tabs.
+    await tx.$queryRaw`SELECT "id" FROM "WorkspaceInvitation" WHERE "id" = ${invitationId} FOR UPDATE`;
+    const invitation = await tx.workspaceInvitation.findUnique({
+      where: { id: invitationId },
+      include: { workspace: { select: { id: true, slug: true, defaultLandingPage: true } } },
     });
-    if (claimed.count !== 1) throw new ServiceError("NOT_FOUND", 404, "This invitation could not be accepted.");
-    await tx.workspaceMember.create({ data: { id: randomUUID(), workspaceId: invitation.workspaceId, userId: actorUserId, role: invitation.role } });
-    if (invitation.emailDeliveredAt && !user.emailVerified) await tx.user.update({ where: { id: actorUserId }, data: { emailVerified: true } });
+    if (!invitation || (expectedTokenHash && invitation.tokenHash !== expectedTokenHash)) {
+      throw new ServiceError("NOT_FOUND", 404, INVITATION_UNAVAILABLE);
+    }
+    const emailMatches = normalizedEmail(user.email) === invitation.emailNormalized;
+    if (!emailMatches || (!user.emailVerified && !invitation.emailDeliveredAt)) {
+      throw new ServiceError("NOT_FOUND", 404, INVITATION_UNAVAILABLE);
+    }
+
+    const member = await tx.workspaceMember.findUnique({
+      where: { workspaceId_userId: { workspaceId: invitation.workspaceId, userId: actorUserId } },
+      select: { id: true },
+    });
+    if (invitation.status === "ACCEPTED" && member) {
+      return { workspaceId: invitation.workspaceId, workspaceSlug: invitation.workspace.slug, landingPage: invitation.workspace.defaultLandingPage };
+    }
+    if (invitation.status !== "PENDING" || invitation.acceptedAt || invitation.revokedAt || invitation.expiresAt <= now) {
+      throw new ServiceError("NOT_FOUND", 404, INVITATION_UNAVAILABLE);
+    }
+
+    // The compound upsert makes duplicate invites and repeated submissions idempotent.
+    await tx.workspaceMember.upsert({
+      where: { workspaceId_userId: { workspaceId: invitation.workspaceId, userId: actorUserId } },
+      create: { id: randomUUID(), workspaceId: invitation.workspaceId, userId: actorUserId, role: invitation.role, lastActiveAt: now },
+      update: { lastActiveAt: now },
+    });
+    await tx.workspaceInvitation.update({ where: { id: invitation.id }, data: { status: "ACCEPTED", acceptedAt: now } });
+    // Delivery through the configured sender proves mailbox control. Copy-link invites do not.
+    if (invitation.emailDeliveredAt && !user.emailVerified) {
+      await tx.user.update({ where: { id: actorUserId }, data: { emailVerified: true } });
+    }
     await tx.workspaceAuditLog.create({ data: { id: randomUUID(), workspaceId: invitation.workspaceId, actorUserId, action: "INVITATION_ACCEPTED", affectedCount: 1 } });
+    return { workspaceId: invitation.workspaceId, workspaceSlug: invitation.workspace.slug, landingPage: invitation.workspace.defaultLandingPage };
   });
-  return { workspaceId: invitation.workspaceId, workspaceSlug: invitation.workspace.slug, landingPage: invitation.workspace.defaultLandingPage };
+}
+
+export async function acceptWorkspaceInvitation(actorUserId: string, token: string, db: typeof prisma = prisma) {
+  if (typeof token !== "string" || token.length < 32 || token.length > 128) {
+    throw new ServiceError("NOT_FOUND", 404, INVITATION_UNAVAILABLE);
+  }
+  const tokenHash = hashWorkspaceInvitationToken(token);
+  const invitation = await db.workspaceInvitation.findUnique({ where: { tokenHash }, select: { id: true } });
+  if (!invitation) throw new ServiceError("NOT_FOUND", 404, INVITATION_UNAVAILABLE);
+  return acceptWorkspaceInvitationRecord(actorUserId, invitation.id, tokenHash, db);
+}
+
+export async function acceptWorkspaceInvitationById(actorUserId: string, invitationId: string, db: typeof prisma = prisma) {
+  if (typeof invitationId !== "string" || invitationId.length < 1 || invitationId.length > 128) {
+    throw new ServiceError("NOT_FOUND", 404, INVITATION_UNAVAILABLE);
+  }
+  return acceptWorkspaceInvitationRecord(actorUserId, invitationId, null, db);
 }
 
 export async function updateMemberRoleForSettings(actorUserId: string, workspaceId: string, memberId: string, role: WorkspaceRole, db: typeof prisma = prisma) {

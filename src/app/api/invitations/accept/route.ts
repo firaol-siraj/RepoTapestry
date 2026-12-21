@@ -8,7 +8,16 @@ export async function POST(request: Request) {
   try {
     const actorUserId = await requireApiUserId();
     const { token } = acceptInvitationSchema.parse(await request.json());
-    return NextResponse.json(await acceptWorkspaceInvitation(actorUserId, token));
+    const accepted = await acceptWorkspaceInvitation(actorUserId, token);
+    const response = NextResponse.json(accepted);
+    response.cookies.set("rt-active-workspace", accepted.workspaceId, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: new URL(request.url).protocol === "https:",
+      path: "/",
+      maxAge: 60 * 60 * 24 * 365,
+    });
+    return response;
   } catch (error) {
     return toHttpErrorResponse(error);
   }

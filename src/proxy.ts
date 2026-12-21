@@ -25,7 +25,7 @@ export function proxy(request: NextRequest) {
 
   const developmentFixturePreview =
     process.env.NODE_ENV !== "production" &&
-    matchesPrefix(pathname, ["/dashboard/settings/preview"]);
+    matchesPrefix(pathname, ["/dashboard/settings/preview", "/workspaces/preview"]);
 
   if (
     matchesPrefix(pathname, PROTECTED_PREFIXES) &&
