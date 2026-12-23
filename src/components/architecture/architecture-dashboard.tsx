@@ -637,7 +637,6 @@ export function ArchitectureDashboard({
         workspaceName={workspaceName}
         workspaceId={workspaceId}
         isDemoWorkspace={false}
-        settingsHref="/dashboard#workspace-settings"
         evolutionHref={`/dashboard/evolution?workspace=${encodeURIComponent(workspaceId ?? "")}&repo=${encodeURIComponent(graph.repo)}`}
         onToggleCollapsed={() => setSidebarCollapsed((c) => !c)}
         onCloseMobile={() => setMobileSidebarOpen(false)}

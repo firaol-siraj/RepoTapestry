@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { cp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
@@ -7,19 +7,36 @@ import sharp from "sharp";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outputDir = path.join(root, "artifacts", "auth-pages");
+const tempRoot = path.join(process.env.TMPDIR ?? "/tmp", `repotapestry-auth-visual-${process.pid}`);
 const port = 3177;
 const externalBaseUrl = process.env.AUTH_VISUAL_BASE_URL;
 const baseUrl = externalBaseUrl ?? `http://127.0.0.1:${port}`;
 await mkdir(outputDir, { recursive: true });
 
 const serverLog = path.join(outputDir, "next-dev.log");
-const server = externalBaseUrl ? null : spawn(process.execPath, ["node_modules/next/dist/bin/next", "dev", "--hostname", "127.0.0.1", "--port", String(port)], {
-  cwd: root,
+if (!externalBaseUrl) {
+  await rm(tempRoot, { recursive: true, force: true });
+  await mkdir(tempRoot, { recursive: true });
+  await cp(path.join(root, "src"), path.join(tempRoot, "src"), { recursive: true });
+  await cp(path.join(root, "public"), path.join(tempRoot, "public"), { recursive: true });
+  await symlink(path.join(root, "prisma"), path.join(tempRoot, "prisma"), "dir");
+  for (const entry of ["package.json", "next.config.ts", "tsconfig.json", "postcss.config.mjs", "eslint.config.mjs", "next-env.d.ts"]) {
+    try {
+      await symlink(path.join(root, entry), path.join(tempRoot, entry), "file");
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+  await symlink(path.join(root, "node_modules"), path.join(tempRoot, "node_modules"), "dir");
+}
+
+const server = externalBaseUrl ? null : spawn(process.execPath, [path.join(root, "node_modules/next/dist/bin/next"), "dev", "--webpack", "--hostname", "127.0.0.1", "--port", String(port)], {
+  cwd: tempRoot,
   env: {
     ...process.env,
     NODE_ENV: "development",
     NEXT_TELEMETRY_DISABLED: "1",
-    DATABASE_URL: "postgresql://scratch:disabled@127.0.0.1:6543/repotapestry_scratch",
+    DATABASE_URL: "postgresql://visual:disabled@127.0.0.1:1/repotapestry_visual_preview",
     BETTER_AUTH_SECRET: "auth-visual-test-secret-not-used-for-preview-123456789",
     BETTER_AUTH_URL: baseUrl,
     GITHUB_CLIENT_ID: "visual-preview-client",
@@ -53,6 +70,7 @@ const sizes = [
   { width: 768, height: 1024 },
   { width: 390, height: 844 },
 ];
+const pageNames = ["sign-in", "sign-up", "forgot-password", "reset-password", "verify-email", "welcome"];
 const errors = [];
 const metrics = [];
 let browser;
@@ -60,7 +78,7 @@ try {
   await waitForServer();
   browser = await chromium.launch({ headless: true });
   for (const size of sizes) {
-    for (const pageName of ["sign-in", "sign-up"]) {
+    for (const pageName of pageNames) {
       const page = await browser.newPage({ viewport: size, deviceScaleFactor: 1 });
       page.on("console", (message) => { if (message.type() === "error") errors.push(`${pageName} ${size.width}x${size.height}: console ${message.text()}`); });
       page.on("pageerror", (error) => errors.push(`${pageName} ${size.width}x${size.height}: ${error.message}`));
@@ -74,7 +92,7 @@ try {
         innerWidth: window.innerWidth,
         scrollHeight: document.documentElement.scrollHeight,
         innerHeight: window.innerHeight,
-        rightVisible: getComputedStyle(document.querySelector(".auth-right")).display !== "none",
+        rightVisible: Boolean(document.querySelector(".auth-right") && getComputedStyle(document.querySelector(".auth-right")).display !== "none"),
       }));
       if (layout.scrollWidth > size.width) errors.push(`${pageName} ${size.width}x${size.height}: horizontal overflow ${layout.scrollWidth}`);
       if (size.width >= 768 && layout.scrollHeight > size.height + 1) errors.push(`${pageName} ${size.width}x${size.height}: desktop vertical overflow ${layout.scrollHeight}`);
@@ -84,7 +102,7 @@ try {
         await eye.click();
         if (await page.locator("#auth-password").getAttribute("type") !== "text") errors.push("sign-in: show password did not reveal value");
         await page.getByRole("button", { name: "Hide password" }).click();
-      } else {
+      } else if (pageName === "sign-up") {
         await page.getByLabel("Password", { exact: true }).fill("SecurePass7");
         for (const requirement of ["8+ characters", "1 uppercase", "1 number"]) {
           const row = page.getByText(requirement, { exact: true });
@@ -93,6 +111,23 @@ try {
         await page.locator("#auth-confirm-password").fill("SecurePass7");
         await page.getByRole("button", { name: "Show confirm password" }).click();
         if (await page.locator("#auth-confirm-password").getAttribute("type") !== "text") errors.push("sign-up: confirm password toggle did not reveal value");
+      } else if (pageName === "reset-password") {
+        await page.getByRole("textbox", { name: "New password", exact: true }).fill("SecurePass7");
+        for (const requirement of ["8+ characters", "1 uppercase", "1 number"]) {
+          const row = page.getByText(requirement, { exact: true });
+          if (!(await row.evaluate((element) => element.classList.contains("is-valid")))) errors.push(`reset-password: ${requirement} did not turn valid`);
+        }
+        await page.getByRole("button", { name: "Show new password" }).click();
+        if (await page.locator("#reset-password").getAttribute("type") !== "text") errors.push("reset-password: show password did not reveal value");
+      } else if (pageName === "verify-email") {
+        await page.getByLabel("Verification code digit 1").fill("123456");
+        if (await page.getByLabel("Verification code digit 6").inputValue() !== "6") errors.push("verify-email: pasting an OTP did not distribute digits");
+      } else if (pageName === "forgot-password") {
+        await page.getByLabel("Email address").fill("maya@example.com");
+        await page.getByRole("button", { name: "Send reset link" }).click();
+        await page.getByText("Preview only: a reset email is not sent.", { exact: true }).waitFor();
+      } else if (pageName === "welcome") {
+        if (await page.getByRole("link", { name: "Continue to RepoTapestry" }).count() !== 1) errors.push("welcome: continue action missing");
       }
       if (size.width === 1480) {
         // Dedicated comparison size is rendered below; this branch intentionally stays empty.
@@ -103,18 +138,27 @@ try {
     }
   }
 
-  for (const pageName of ["sign-in", "sign-up"]) {
-    const page = await browser.newPage({ viewport: { width: 1480, height: 935 }, deviceScaleFactor: 1 });
+  const stitchPageNames = {
+    "sign-in": "auth-sign-in",
+    "sign-up": "auth-sign-up",
+    "forgot-password": "auth-forgot-password",
+    "reset-password": "auth-reset-password",
+    "verify-email": "auth-verify-email",
+    welcome: "auth-success",
+  };
+  for (const pageName of pageNames) {
+    const page = await browser.newPage({ viewport: { width: 1467, height: 917 }, deviceScaleFactor: 1 });
     await page.goto(`${baseUrl}/auth-preview/${pageName}`, { waitUntil: "networkidle" });
     await page.addStyleTag({ content: ".nextjs-portal { display: none !important; }" });
-    const fullPath = path.join(outputDir, `${pageName}-1480x935.png`);
-    await page.screenshot({ path: fullPath, fullPage: true });
+    const fullPath = path.join(outputDir, `${pageName}-1467x917.png`);
+    await page.screenshot({ path: fullPath, fullPage: false, timeout: 30_000 }).catch((error) => {
+      throw new Error(`${pageName}: screenshot capture failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
     const scaledPath = path.join(outputDir, `${pageName}-scaled-0.8.png`);
-    await sharp(fullPath).resize({ width: 1184, height: 748 }).png().toFile(scaledPath);
+    await sharp(fullPath).resize({ width: 1174, height: 734 }).png().toFile(scaledPath);
 
-    const referencePath = path.join(root, "design", "stitch", `auth-${pageName}.png`);
-    const refMeta = await sharp(referencePath).metadata();
-    const crop = { left: 12, top: 12, width: Math.min(1174, refMeta.width - 12), height: Math.min(734, refMeta.height - 12) };
+    const referencePath = path.join(root, "design", "stitch", `${stitchPageNames[pageName]}.png`);
+    const crop = { left: 12, top: 12, width: 1174, height: 734 };
     const referenceCrop = await sharp(referencePath).extract(crop).png().toBuffer();
     const renderedCrop = await sharp(scaledPath).extract({ left: 0, top: 0, width: crop.width, height: crop.height }).png().toBuffer();
     const reference = await sharp(referenceCrop).removeAlpha().raw().toBuffer();
@@ -140,6 +184,7 @@ try {
   if (server) await writeFile(serverLog, log).catch(() => undefined);
   if (browser) await browser.close();
   server?.kill("SIGTERM");
+  if (!externalBaseUrl) await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
 }
 
 await writeFile(path.join(outputDir, "smoke-metrics.json"), JSON.stringify({ metrics, errors }, null, 2));
@@ -148,7 +193,7 @@ if (errors.length) {
   process.exitCode = 1;
 } else {
   console.log(`Auth preview browser smoke: ${metrics.length} viewport-page renders passed; no console errors or layout failures.`);
-  for (const pageName of ["sign-in", "sign-up"]) {
+  for (const pageName of pageNames) {
     console.log(`${pageName}: ${await (await import("node:fs/promises")).readFile(path.join(outputDir, `${pageName}-pixel-diff.txt`), "utf8")}`);
   }
   console.log(`Screenshots and diffs: ${path.relative(root, outputDir)}`);

@@ -6,6 +6,7 @@ import { prisma } from "@/lib/prisma";
 import { ServiceError } from "@/lib/services/errors";
 import { filterReadableRepositoriesForUser, type RepositoryAccessDeps } from "@/lib/services/repository-access-service";
 import { requireSettingsWorkspaceMembership } from "@/lib/services/workspace-settings-service";
+import { lockWorkspaceForMutation } from "@/lib/services/workspace-service";
 import { MAX_INDEXED_TEXT_FILE_BYTES } from "@/lib/indexing/file-exclusions";
 import { can, type SettingsRole } from "@/lib/settings/permissions";
 import type { AIDataSettingsData } from "@/lib/settings/ai-data-fixture";
@@ -56,7 +57,7 @@ export async function getWorkspaceAIDataSettings(
   const [workspace, allExcludedCount, excludedRepositories, savedInvestigationCount] = await Promise.all([
     db.workspace.findUnique({
       where: { id: workspaceId },
-      select: { id: true, name: true, slug: true, updatedAt: true, aiInvestigationsEnabled: true },
+      select: { id: true, name: true, slug: true, updatedAt: true, aiInvestigationsEnabled: true, skipBuiltIns: true, exclusionPatterns: true },
     }),
     db.repository.count({ where: { workspaceId, aiExcluded: true } }),
     db.repository.findMany({
@@ -88,7 +89,8 @@ export async function getWorkspaceAIDataSettings(
       hiddenCount: Math.max(0, allExcludedCount - visibleNames.length),
     },
     // Workspace glob settings will be added by the Indexing page phase. No pattern field exists yet.
-    workspacePatternsConfigured: false,
+    workspacePatternsConfigured: Boolean(workspace.exclusionPatterns.trim()),
+    indexingExclusions: { skipBuiltIns: workspace.skipBuiltIns },
     provider: {
       name: provider ? PROVIDER_NAMES[provider.provider] ?? provider.provider : "No AI provider is configured",
       configured: provider !== null,
@@ -111,6 +113,7 @@ export async function updateWorkspaceAIInvestigations(
   const input = updateAIDataSettingsSchema.parse(rawInput);
   const version = expectedVersion(input.version);
   await db.$transaction(async (tx) => {
+    await lockWorkspaceForMutation(tx, workspaceId);
     await requireSettingsWorkspaceMembership(actorUserId, workspaceId, tx, "EDIT_SETTINGS");
     const result = await tx.workspace.updateMany({
       where: { id: workspaceId, updatedAt: version },
@@ -143,6 +146,7 @@ export async function deleteWorkspaceSavedInvestigations(
 ): Promise<{ deletedCount: number }> {
   const input = deleteWorkspaceInvestigationsSchema.parse(rawInput);
   return db.$transaction(async (tx) => {
+    await lockWorkspaceForMutation(tx, workspaceId);
     await requireSettingsWorkspaceMembership(
       actorUserId,
       workspaceId,

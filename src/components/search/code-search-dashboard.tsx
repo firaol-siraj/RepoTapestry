@@ -846,7 +846,6 @@ export function CodeSearchDashboard({
         workspaceName={workspaceName}
         workspaceId={workspaceId}
         isDemoWorkspace={false}
-        settingsHref="/dashboard#workspace-settings"
         evolutionHref={`/dashboard/evolution?workspace=${encodeURIComponent(workspaceId ?? "")}${selectedSidebarRepo ? `&repo=${encodeURIComponent(selectedSidebarRepo.id)}` : ""}`}
         onToggleCollapsed={() => setSidebarCollapsed((c) => !c)}
         onCloseMobile={() => setMobileSidebarOpen(false)}

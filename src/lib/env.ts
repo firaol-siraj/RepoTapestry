@@ -1,4 +1,5 @@
 import "server-only";
+import { isIP } from "node:net";
 import path from "node:path";
 
 export type NodeEnvironment = "development" | "test" | "production";
@@ -17,6 +18,17 @@ export interface ServerEnv {
   readonly githubOAuth: GitHubOAuthEnv | null;
   readonly snapshotStorageDir: string;
   readonly email: { readonly resendApiKey: string; readonly from: string } | null;
+  readonly signupRateLimit: {
+    readonly emailMax: number;
+    readonly ipMax: number;
+    readonly windowSeconds: number;
+  };
+  readonly loginRateLimit: {
+    readonly emailMax: number;
+    readonly ipMax: number;
+    readonly windowSeconds: number;
+  };
+  readonly authTrustedProxies: readonly string[];
 }
 
 export interface PublicEnv {
@@ -28,6 +40,40 @@ export class EnvConfigurationError extends Error {
     super(message);
     this.name = "EnvConfigurationError";
   }
+}
+
+export function validateAuthTrustedProxies(value: string | undefined): readonly string[] {
+  if (value === undefined || value.trim() === "") return Object.freeze([]);
+  const entries = value.split(",").map((entry) => entry.trim());
+  if (entries.some((entry) => entry === "")) {
+    throw new EnvConfigurationError("Invalid AUTH_TRUSTED_PROXIES: provide comma-separated proxy IP addresses or CIDR ranges.");
+  }
+  for (const entry of entries) {
+    const slash = entry.lastIndexOf("/");
+    const address = slash === -1 ? entry : entry.slice(0, slash);
+    const family = isIP(address);
+    if (!family) {
+      throw new EnvConfigurationError("Invalid AUTH_TRUSTED_PROXIES: each entry must be an IPv4 or IPv6 address, optionally with a CIDR prefix.");
+    }
+    if (slash !== -1) {
+      const prefixText = entry.slice(slash + 1);
+      if (!/^\d+$/.test(prefixText)) {
+        throw new EnvConfigurationError("Invalid AUTH_TRUSTED_PROXIES: CIDR prefixes must be whole numbers.");
+      }
+      const prefix = Number(prefixText);
+      if (prefix < 0 || prefix > (family === 4 ? 32 : 128)) {
+        throw new EnvConfigurationError("Invalid AUTH_TRUSTED_PROXIES: CIDR prefix is outside the address range.");
+      }
+    }
+  }
+  return Object.freeze([...new Set(entries)]);
+}
+
+export function getAuthProxyEnv(): Pick<ServerEnv, "nodeEnv" | "authTrustedProxies"> {
+  return Object.freeze({
+    nodeEnv: parseNodeEnv(process.env.NODE_ENV),
+    authTrustedProxies: validateAuthTrustedProxies(process.env.AUTH_TRUSTED_PROXIES),
+  });
 }
 
 function parseNodeEnv(value: string | undefined): NodeEnvironment {
@@ -205,6 +251,48 @@ export function validateEmailEnv(
   return Object.freeze({ resendApiKey: key, from });
 }
 
+function validatePositiveIntegerSetting(
+  variableName: string,
+  value: string | undefined,
+  fallback: number,
+  maximum: number,
+): number {
+  const normalized = value?.trim() ?? "";
+  if (normalized === "") return fallback;
+  if (!/^\d+$/.test(normalized)) {
+    throw new EnvConfigurationError(`Invalid ${variableName}: expected a positive integer.`);
+  }
+  const parsed = Number(normalized);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maximum) {
+    throw new EnvConfigurationError(`Invalid ${variableName}: expected an integer from 1 to ${maximum}.`);
+  }
+  return parsed;
+}
+
+export function validateSignupRateLimitEnv(
+  emailMax: string | undefined,
+  ipMax: string | undefined,
+  windowSeconds: string | undefined,
+): ServerEnv["signupRateLimit"] {
+  return Object.freeze({
+    emailMax: validatePositiveIntegerSetting("AUTH_SIGNUP_EMAIL_LIMIT", emailMax, 5, 1000),
+    ipMax: validatePositiveIntegerSetting("AUTH_SIGNUP_IP_LIMIT", ipMax, 25, 10_000),
+    windowSeconds: validatePositiveIntegerSetting("AUTH_SIGNUP_LIMIT_WINDOW_SECONDS", windowSeconds, 60, 86_400),
+  });
+}
+
+export function validateLoginRateLimitEnv(
+  emailMax: string | undefined,
+  ipMax: string | undefined,
+  windowSeconds: string | undefined,
+): ServerEnv["loginRateLimit"] {
+  return Object.freeze({
+    emailMax: validatePositiveIntegerSetting("AUTH_LOGIN_EMAIL_LIMIT", emailMax, 10, 1000),
+    ipMax: validatePositiveIntegerSetting("AUTH_LOGIN_IP_LIMIT", ipMax, 30, 10_000),
+    windowSeconds: validatePositiveIntegerSetting("AUTH_LOGIN_LIMIT_WINDOW_SECONDS", windowSeconds, 60, 86_400),
+  });
+}
+
 let cachedServerEnv: ServerEnv | undefined;
 
 /**
@@ -237,6 +325,17 @@ export function getServerEnv(): ServerEnv {
       process.env.SNAPSHOT_STORAGE_DIR,
     ),
     email: validateEmailEnv(process.env.RESEND_API_KEY, process.env.EMAIL_FROM),
+    signupRateLimit: validateSignupRateLimitEnv(
+      process.env.AUTH_SIGNUP_EMAIL_LIMIT,
+      process.env.AUTH_SIGNUP_IP_LIMIT,
+      process.env.AUTH_SIGNUP_LIMIT_WINDOW_SECONDS,
+    ),
+    loginRateLimit: validateLoginRateLimitEnv(
+      process.env.AUTH_LOGIN_EMAIL_LIMIT,
+      process.env.AUTH_LOGIN_IP_LIMIT,
+      process.env.AUTH_LOGIN_LIMIT_WINDOW_SECONDS,
+    ),
+    authTrustedProxies: validateAuthTrustedProxies(process.env.AUTH_TRUSTED_PROXIES),
   });
 
   return cachedServerEnv;

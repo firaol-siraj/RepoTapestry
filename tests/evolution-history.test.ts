@@ -139,7 +139,7 @@ describe("repository evolution analysis", () => {
         db: fakeDb,
         requireMembership: async () => ({
           id: "membership-1", workspaceId: "workspace-1", userId: "user-1", role: "MEMBER" as never,
-          createdAt: new Date(), updatedAt: new Date(),
+          createdAt: new Date(), updatedAt: new Date(), lastActiveAt: null,
         }),
         canRead: async () => ({ allowed: false, revoked: false }),
       }),

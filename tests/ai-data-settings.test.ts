@@ -23,7 +23,7 @@ describe("AI & Data settings services", () => {
     const now = new Date(VERSION);
     const db = {
       workspaceMember: { findUnique: async () => ({ role: "MEMBER" }) },
-      workspace: { findUnique: async () => ({ id: "ws-a", name: "Acme Engineering", slug: "acme-eng", updatedAt: now, aiInvestigationsEnabled: true }) },
+      workspace: { findUnique: async () => ({ id: "ws-a", name: "Acme Engineering", slug: "acme-eng", updatedAt: now, aiInvestigationsEnabled: true, skipBuiltIns: true, exclusionPatterns: "*.generated.ts" }) },
       repository: {
         count: async () => 2,
         findMany: async () => [readableRepository, { ...readableRepository, id: "repo-hidden", externalId: "repo-202", name: "payroll-private", fullName: "acme/payroll-private" }],
@@ -46,6 +46,8 @@ describe("AI & Data settings services", () => {
     assert.equal(result.excludedRepositories.hiddenCount, 1);
     assert.deepEqual(result.excludedRepositories.visibleNames, ["acme/payroll-service"]);
     assert.equal(result.savedInvestigationCount, 1);
+    assert.equal(result.workspacePatternsConfigured, true);
+    assert.deepEqual(result.indexingExclusions, { skipBuiltIns: true });
     assert.equal(JSON.stringify(result).includes("payroll-private"), false);
   });
 
@@ -54,6 +56,7 @@ describe("AI & Data settings services", () => {
       const audit: unknown[] = [];
       const now = new Date(VERSION);
       const tx = {
+        $queryRaw: async () => [],
         workspaceMember: { findUnique: async () => ({ role }) },
         workspace: { updateMany: async () => ({ count: 1 }) },
         workspaceAuditLog: { create: async (args: unknown) => { audit.push(args); } },
@@ -71,6 +74,7 @@ describe("AI & Data settings services", () => {
 
     const staleDb = {
       $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
+        $queryRaw: async () => [],
         workspaceMember: { findUnique: async () => ({ role: "ADMIN" }) },
         workspace: { updateMany: async () => ({ count: 0 }) },
       }),
@@ -81,6 +85,7 @@ describe("AI & Data settings services", () => {
   it("returns 403 for member toggle attempts", async () => {
     const db = {
       $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
+        $queryRaw: async () => [],
         workspaceMember: { findUnique: async () => ({ role: "MEMBER" }) },
       }),
     } as never;
@@ -91,6 +96,7 @@ describe("AI & Data settings services", () => {
     let deleteWhere: unknown;
     let auditData: unknown;
     const tx = {
+      $queryRaw: async () => [],
       workspaceMember: { findUnique: async () => ({ role: "OWNER" }) },
       workspace: { findUnique: async () => ({ slug: "acme-eng" }) },
       investigation: { deleteMany: async ({ where }: { where: unknown }) => { deleteWhere = where; return { count: 3 }; } },
@@ -106,11 +112,12 @@ describe("AI & Data settings services", () => {
   });
 
   it("rejects non-owner delete attempts and mismatched typed slugs before deleting", async () => {
-    const memberDb = { $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ workspaceMember: { findUnique: async () => ({ role: "ADMIN" }) } }) } as never;
+    const memberDb = { $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ $queryRaw: async () => [], workspaceMember: { findUnique: async () => ({ role: "ADMIN" }) } }) } as never;
     await assert.rejects(deleteWorkspaceSavedInvestigations("admin-a", "ws-a", { slug: "acme-eng" }, memberDb), (error: unknown) => error instanceof ServiceError && error.statusCode === 403);
 
     let deleteCount = 0;
     const tx = {
+      $queryRaw: async () => [],
       workspaceMember: { findUnique: async () => ({ role: "OWNER" }) },
       workspace: { findUnique: async () => ({ slug: "acme-eng" }) },
       investigation: { deleteMany: async () => { deleteCount += 1; return { count: 0 }; } },
@@ -125,6 +132,7 @@ describe("AI & Data settings services", () => {
     let deleteCount = 0;
     const db = {
       $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
+        $queryRaw: async () => [],
         workspaceMember: { findUnique: async () => null },
         investigation: { deleteMany: async () => { deleteCount += 1; return { count: 0 }; } },
       }),

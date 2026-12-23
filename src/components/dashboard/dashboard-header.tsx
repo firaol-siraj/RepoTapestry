@@ -283,6 +283,7 @@ export function DashboardSearchDialog({
   investigationResults,
   symbolResults,
   settingsHref = "/dashboard/settings",
+  settingsTitle = "Settings > General",
 }: {
   open: boolean;
   onClose: () => void;
@@ -291,6 +292,7 @@ export function DashboardSearchDialog({
   investigationResults?: readonly DashboardInvestigation[];
   symbolResults?: readonly DashboardSymbolResult[];
   settingsHref?: string;
+  settingsTitle?: string;
 }) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -323,7 +325,7 @@ export function DashboardSearchDialog({
     const pages: SearchResult[] = [{
       id: "page-settings-general",
       type: "Page",
-      title: "Settings > General",
+      title: settingsTitle,
       detail: "Workspace settings",
       href: settingsHref,
     }];
@@ -333,7 +335,7 @@ export function DashboardSearchDialog({
       ? allResults.filter((result) => `${result.title} ${result.detail}`.toLowerCase().includes(normalized))
       : allResults
     ).slice(0, 8);
-  }, [query, repositoryResults, investigationResults, symbolResults, settingsHref]);
+  }, [query, repositoryResults, investigationResults, symbolResults, settingsHref, settingsTitle]);
 
   useEffect(() => {
     if (!open) return;

@@ -7,12 +7,14 @@ import type {
 import { prisma } from "@/lib/prisma";
 import { ServiceError } from "@/lib/services/errors";
 import {
+  canUserReadRepository,
   filterReadableRepositoriesForUser,
   type RepositoryAccessDeps,
 } from "@/lib/services/repository-access-service";
 import {
   deleteRepositoriesWithDependencies,
   isUniqueConstraintError,
+  lockWorkspaceForMutation,
   requireWorkspaceMembership,
   type PrismaExecutor,
 } from "@/lib/services/workspace-service";
@@ -34,6 +36,7 @@ export type RepositorySummary = {
   aiExcluded: boolean;
   indexingStatus: IndexingStatus;
   currentRevisionId: string | null;
+  contentCommitSha?: string | null;
   lastIndexedAt: Date | null;
   revisionCount: number;
   graphNodeCount: number;
@@ -92,6 +95,7 @@ export async function listRepositoriesForWorkspace(
     aiExcluded: repo.aiExcluded,
     indexingStatus: repo.indexingStatus,
     currentRevisionId: repo.currentRevisionId,
+    contentCommitSha: repo.contentCommitSha,
     lastIndexedAt: repo.lastIndexedAt,
     revisionCount: repo._count.revisions,
     graphNodeCount: repo._count.graphNodes,
@@ -128,22 +132,24 @@ export async function createRepository(
   db: PrismaExecutor = prisma,
 ): Promise<RepositorySummary> {
   const input = createRepositorySchema.parse(rawInput);
-  await requireWorkspaceMembership(db, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
-
   const fullName = buildFullName(input.owner, input.name);
 
   try {
-    const repo = await db.repository.create({
-      data: {
-        workspaceId,
-        provider: input.provider,
-        externalId: input.externalId ?? null,
-        owner: input.owner,
-        name: input.name,
-        fullName,
-        defaultBranch: input.defaultBranch,
-        visibility: input.visibility,
-      },
+    const repo = await db.$transaction(async (tx) => {
+      await lockWorkspaceForMutation(tx, workspaceId);
+      await requireWorkspaceMembership(tx, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
+      return tx.repository.create({
+        data: {
+          workspaceId,
+          provider: input.provider,
+          externalId: input.externalId ?? null,
+          owner: input.owner,
+          name: input.name,
+          fullName,
+          defaultBranch: input.defaultBranch,
+          visibility: input.visibility,
+        },
+      });
     });
 
     return {
@@ -159,6 +165,7 @@ export async function createRepository(
       aiExcluded: repo.aiExcluded,
       indexingStatus: repo.indexingStatus,
       currentRevisionId: repo.currentRevisionId,
+      contentCommitSha: repo.contentCommitSha,
       lastIndexedAt: repo.lastIndexedAt,
       revisionCount: 0,
       graphNodeCount: 0,
@@ -183,6 +190,7 @@ export async function getRepositoryForWorkspace(
   workspaceId: string,
   repositoryId: string,
   db: PrismaExecutor = prisma,
+  accessDeps?: RepositoryAccessDeps,
 ): Promise<RepositoryDetail> {
   await requireWorkspaceMembership(db, actorUserId, workspaceId);
 
@@ -215,6 +223,15 @@ export async function getRepositoryForWorkspace(
   });
 
   if (!repo) {
+    throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
+  }
+
+  // Workspace membership alone does not grant access to a repository that the
+  // member's own GitHub account cannot read. The shared check uses the same
+  // short-lived per-user decision cache as repository listing and fails closed
+  // when the token is missing, revoked, or GitHub cannot verify access.
+  const access = await canUserReadRepository(actorUserId, repo, accessDeps);
+  if (!access.allowed) {
     throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
   }
 
@@ -253,6 +270,7 @@ export async function updateRepository(
 
   try {
     return await db.$transaction(async (tx) => {
+      await lockWorkspaceForMutation(tx, workspaceId);
       await requireWorkspaceMembership(tx, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
 
       const existing = await tx.repository.findUnique({
@@ -353,6 +371,7 @@ export async function deleteRepository(
   db: typeof prisma = prisma,
 ): Promise<{ deletedId: string }> {
   await db.$transaction(async (tx) => {
+    await lockWorkspaceForMutation(tx, workspaceId);
     await requireWorkspaceMembership(tx, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
 
     const existing = await tx.repository.findUnique({

@@ -1,5 +1,6 @@
 import "server-only";
 import { createHash } from "node:crypto";
+import { Prisma } from "@/generated/prisma/client";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { generateStructured, isAiProviderConfigured } from "@/lib/ai/provider";
@@ -15,6 +16,7 @@ import { relevantDiff, classifyEvolutionModule, compareDependencyManifests, comp
 import { requireReadableEvolutionRepository } from "@/lib/services/repository-evolution-service";
 import { enforceUserRateLimit } from "@/lib/services/rate-limit";
 import { ServiceError } from "@/lib/services/errors";
+import { lockWorkspaceForMutation, requireWorkspaceMembership } from "@/lib/services/workspace-service";
 import { evolutionPageQuerySchema } from "@/lib/validation/repository-evolution";
 import type {
   EvolutionCommit,
@@ -289,7 +291,24 @@ async function analyzeDependencies(
   return { status: result.status, changes: result.changes };
 }
 
+async function authorizeEvolutionWrite(
+  tx: Prisma.TransactionClient,
+  actorUserId: string,
+  workspaceId: string,
+  repositoryId: string,
+): Promise<void> {
+  await lockWorkspaceForMutation(tx, workspaceId);
+  await requireWorkspaceMembership(tx, actorUserId, workspaceId);
+  const repository = await tx.repository.findUnique({
+    where: { id_workspaceId: { id: repositoryId, workspaceId } },
+    select: { id: true },
+  });
+  if (!repository) throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
+}
+
 async function ingestCommit(
+  actorUserId: string,
+  workspaceId: string,
   token: string,
   repository: { id: string; owner: string; name: string },
   branch: string,
@@ -311,37 +330,38 @@ async function ingestCommit(
     };
   });
   const dependencyAnalysis = await analyzeDependencies(token, repository, detail);
-  const row = await prisma.commit.upsert({
-    where: { repositoryId_sha: { repositoryId: repository.id, sha: detail.sha } },
-    create: {
-      repositoryId: repository.id,
-      sha: detail.sha,
-      message: detail.message,
-      authorName: detail.authorName,
-      authorLogin: detail.authorLogin,
-      committedAt: new Date(detail.committedAt),
-      parentShas: [...detail.parentShas],
-      branchRefs: [branch],
-      additions: detail.additions,
-      deletions: detail.deletions,
-      filesChangedCount: detail.files.length,
-      dependencyStatus: dependencyAnalysis.status,
-    },
-    update: {
-      message: detail.message,
-      authorName: detail.authorName,
-      authorLogin: detail.authorLogin,
-      committedAt: new Date(detail.committedAt),
-      parentShas: [...detail.parentShas],
-      branchRefs: { push: branch },
-      additions: detail.additions,
-      deletions: detail.deletions,
-      filesChangedCount: detail.files.length,
-      dependencyStatus: dependencyAnalysis.status,
-    },
-    select: { id: true },
-  });
   await prisma.$transaction(async (tx) => {
+    await authorizeEvolutionWrite(tx, actorUserId, workspaceId, repository.id);
+    const row = await tx.commit.upsert({
+      where: { repositoryId_sha: { repositoryId: repository.id, sha: detail.sha } },
+      create: {
+        repositoryId: repository.id,
+        sha: detail.sha,
+        message: detail.message,
+        authorName: detail.authorName,
+        authorLogin: detail.authorLogin,
+        committedAt: new Date(detail.committedAt),
+        parentShas: [...detail.parentShas],
+        branchRefs: [branch],
+        additions: detail.additions,
+        deletions: detail.deletions,
+        filesChangedCount: detail.files.length,
+        dependencyStatus: dependencyAnalysis.status,
+      },
+      update: {
+        message: detail.message,
+        authorName: detail.authorName,
+        authorLogin: detail.authorLogin,
+        committedAt: new Date(detail.committedAt),
+        parentShas: [...detail.parentShas],
+        branchRefs: { push: branch },
+        additions: detail.additions,
+        deletions: detail.deletions,
+        filesChangedCount: detail.files.length,
+        dependencyStatus: dependencyAnalysis.status,
+      },
+      select: { id: true },
+    });
     await tx.commitFile.deleteMany({ where: { commitId: row.id } });
     await tx.commitDependencyChange.deleteMany({ where: { commitId: row.id } });
     if (files.length) await tx.commitFile.createMany({ data: files.map((file) => ({ commitId: row.id, repositoryId: repository.id, ...file })) });
@@ -349,7 +369,7 @@ async function ingestCommit(
   });
 }
 
-async function syncTags(token: string, repository: { id: string; owner: string; name: string }): Promise<void> {
+async function syncTags(actorUserId: string, workspaceId: string, token: string, repository: { id: string; owner: string; name: string }): Promise<void> {
   const tags = await listGitHubTags(token, repository.owner, repository.name);
   for (const tag of tags.slice(0, 30)) {
     let targetCommittedAt: Date | null = null;
@@ -359,12 +379,27 @@ async function syncTags(token: string, repository: { id: string; owner: string; 
     } catch (error) {
       if (!(error instanceof ServiceError && error.statusCode === 404)) throw error;
     }
-    await prisma.repositoryTag.upsert({
-      where: { repositoryId_name: { repositoryId: repository.id, name: tag.name } },
-      create: { repositoryId: repository.id, name: tag.name, targetSha: tag.targetSha, targetCommittedAt },
-      update: { targetSha: tag.targetSha, targetCommittedAt },
+    await prisma.$transaction(async (tx) => {
+      await authorizeEvolutionWrite(tx, actorUserId, workspaceId, repository.id);
+      await tx.repositoryTag.upsert({
+        where: { repositoryId_name: { repositoryId: repository.id, name: tag.name } },
+        create: { repositoryId: repository.id, name: tag.name, targetSha: tag.targetSha, targetCommittedAt },
+        update: { targetSha: tag.targetSha, targetCommittedAt },
+      });
     });
   }
+}
+
+async function updateEvolutionCursor<T>(
+  actorUserId: string,
+  workspaceId: string,
+  repositoryId: string,
+  update: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return prisma.$transaction(async (tx) => {
+    await authorizeEvolutionWrite(tx, actorUserId, workspaceId, repositoryId);
+    return update(tx);
+  });
 }
 
 export async function syncRepositoryEvolution(
@@ -377,10 +412,13 @@ export async function syncRepositoryEvolution(
   const branch = requestedBranch?.trim() || repository.defaultBranch;
   enforceUserRateLimit(actorUserId, `evolution-sync:${workspaceId}:${repositoryId}`, 20, 60_000);
   const token = await getGitHubAccessTokenForUser(actorUserId);
-  let cursor = await prisma.evolutionSyncCursor.findUnique({ where: { repositoryId_branch: { repositoryId, branch } } });
-  if (!cursor) cursor = await prisma.evolutionSyncCursor.create({ data: { repositoryId, branch } });
+  const existingCursor = await prisma.evolutionSyncCursor.findUnique({ where: { repositoryId_branch: { repositoryId, branch } } });
+  const cursor = existingCursor ?? await updateEvolutionCursor(actorUserId, workspaceId, repositoryId, async (tx) => {
+      const existing = await tx.evolutionSyncCursor.findUnique({ where: { repositoryId_branch: { repositoryId, branch } } });
+      return existing ?? tx.evolutionSyncCursor.create({ data: { repositoryId, branch } });
+    });
   if (!cursor.backfillComplete) {
-    if (cursor.backfillPage === 1) await syncTags(token, repository);
+    if (cursor.backfillPage === 1) await syncTags(actorUserId, workspaceId, token, repository);
     const since = new Date(Date.now() - INITIAL_BACKFILL_DAYS * 86_400_000).toISOString();
     const page = await listGitHubEvolutionCommits(token, repository.owner, repository.name, {
       branch,
@@ -390,13 +428,13 @@ export async function syncRepositoryEvolution(
       etag: cursor.backfillPage === 1 ? cursor.etag : null,
     });
     if (page.notModified) {
-      await prisma.evolutionSyncCursor.update({ where: { id: cursor.id }, data: { lastSyncedAt: new Date() } });
+      await updateEvolutionCursor(actorUserId, workspaceId, repositoryId, (tx) => tx.evolutionSyncCursor.update({ where: { id: cursor.id }, data: { lastSyncedAt: new Date() } }));
       return { branch, addedCommits: 0, backfillComplete: cursor.backfillComplete, notModified: true };
     }
     const batch = selectEvolutionBackfillBatch(page.commits, cursor.backfillPage, page.hasNextPage);
-    for (const commit of batch.commits) await ingestCommit(token, repository, branch, commit);
+    for (const commit of batch.commits) await ingestCommit(actorUserId, workspaceId, token, repository, branch, commit);
     const complete = batch.complete;
-    await prisma.evolutionSyncCursor.update({
+    await updateEvolutionCursor(actorUserId, workspaceId, repositoryId, (tx) => tx.evolutionSyncCursor.update({
       where: { id: cursor.id },
       data: {
         lastSyncedSha: cursor.lastSyncedSha ?? page.commits[0]?.sha ?? null,
@@ -406,7 +444,7 @@ export async function syncRepositoryEvolution(
         backfillComplete: complete,
         lastSyncedAt: new Date(),
       },
-    });
+    }));
     return { branch, addedCommits: batch.commits.length, backfillComplete: complete, notModified: false };
   }
 
@@ -417,7 +455,7 @@ export async function syncRepositoryEvolution(
     etag: cursor.etag,
   });
   if (page.notModified) {
-    await prisma.evolutionSyncCursor.update({ where: { id: cursor.id }, data: { lastSyncedAt: new Date() } });
+    await updateEvolutionCursor(actorUserId, workspaceId, repositoryId, (tx) => tx.evolutionSyncCursor.update({ where: { id: cursor.id }, data: { lastSyncedAt: new Date() } }));
     return { branch, addedCommits: 0, backfillComplete: true, notModified: true };
   }
   const pending: typeof page.commits[number][] = [];
@@ -434,8 +472,8 @@ export async function syncRepositoryEvolution(
     currentPage = await listGitHubEvolutionCommits(token, repository.owner, repository.name, { branch, page: pageNumber, perPage: PAGE_SIZE });
   }
   const toIngest = pending.slice(0, INITIAL_BACKFILL_CAP);
-  for (const commit of toIngest) await ingestCommit(token, repository, branch, commit);
-  await prisma.evolutionSyncCursor.update({
+  for (const commit of toIngest) await ingestCommit(actorUserId, workspaceId, token, repository, branch, commit);
+  await updateEvolutionCursor(actorUserId, workspaceId, repositoryId, (tx) => tx.evolutionSyncCursor.update({
     where: { id: cursor.id },
     data: {
       lastSyncedSha: page.commits[0]?.sha ?? cursor.lastSyncedSha,
@@ -443,7 +481,7 @@ export async function syncRepositoryEvolution(
       etag: page.etag,
       lastSyncedAt: new Date(),
     },
-  });
+  }));
   return { branch, addedCommits: toIngest.length, backfillComplete: true, notModified: false };
 }
 
@@ -457,6 +495,8 @@ async function getCachedDetail(userId: string, repositoryId: string, repository:
 }
 
 async function ensureSymbols(
+  actorUserId: string,
+  workspaceId: string,
   commitRow: NonNullable<Awaited<ReturnType<typeof getCommitRow>>>,
   token: string,
   repository: { owner: string; name: string },
@@ -466,7 +506,7 @@ async function ensureSymbols(
   const detail = await getGitHubEvolutionCommit(token, repository.owner, repository.name, commitRow.sha);
   const sourceFiles = detail.files.filter((file) => /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(file.path));
   if (sourceFiles.length > 20 || sourceFiles.some((file) => file.additions + file.deletions > 12_000)) {
-    await prisma.commit.update({ where: { id: commitRow.id }, data: { symbolStatus: "UNAVAILABLE" } });
+    await updateEvolutionCursor(actorUserId, workspaceId, commitRow.repositoryId, async (tx) => tx.commit.update({ where: { id: commitRow.id }, data: { symbolStatus: "UNAVAILABLE" } }));
     return;
   }
   const inputs: Array<{ path: string; status: "ADDED" | "MODIFIED" | "DELETED"; before: string | null; after: string | null }> = [];
@@ -476,13 +516,14 @@ async function ensureSymbols(
       file.status !== "DELETED" ? fileAt(token, repository, file.path, commitRow.sha) : Promise.resolve({ text: null, readable: true }),
     ]);
     if (!before.readable || !after.readable || (file.status !== "ADDED" && parent && before.text === null) || (file.status !== "DELETED" && after.text === null)) {
-      await prisma.commit.update({ where: { id: commitRow.id }, data: { symbolStatus: "UNAVAILABLE" } });
+      await updateEvolutionCursor(actorUserId, workspaceId, commitRow.repositoryId, async (tx) => tx.commit.update({ where: { id: commitRow.id }, data: { symbolStatus: "UNAVAILABLE" } }));
       return;
     }
     inputs.push({ path: file.path, status: file.status, before: before.text, after: after.text });
   }
   const analysis = compareSourceSymbols(inputs);
   await prisma.$transaction(async (tx) => {
+    await authorizeEvolutionWrite(tx, actorUserId, workspaceId, commitRow.repositoryId);
     await tx.commitSymbolChange.deleteMany({ where: { commitId: commitRow.id } });
     if (analysis.changes.length) await tx.commitSymbolChange.createMany({ data: analysis.changes.map((change) => ({ commitId: commitRow.id, ...change })) });
     await tx.commit.update({ where: { id: commitRow.id }, data: { symbolStatus: analysis.status } });
@@ -622,7 +663,7 @@ export async function getRepositoryEvolutionCommit(
   if (!row) throw new ServiceError("NOT_FOUND", 404, "Commit not found.");
   const token = await getGitHubAccessTokenForUser(actorUserId);
   const detail = await getCachedDetail(actorUserId, repositoryId, repository, row.sha, token);
-  await ensureSymbols(row, token, repository);
+  await ensureSymbols(actorUserId, workspaceId, row, token, repository);
   const [freshRow, impacts] = await Promise.all([
     getCommitRow(repositoryId, row.sha),
     investigationImpacts(repositoryId, row.sha, row.files.map((file) => ({ path: file.path, moduleName: file.moduleName })), detail, token, repository),

@@ -41,6 +41,9 @@ export function WorkspaceDirectoryClient({ data, publicHost, activeWorkspaceId, 
   const [menuOpen, setMenuOpen] = useState(false);
   const [busyInvitation, setBusyInvitation] = useState<string | null>(null);
   const [busyWorkspace, setBusyWorkspace] = useState<string | null>(null);
+  const [signOutPending, setSignOutPending] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const signOutInFlight = useRef(false);
   const [invitationError, setInvitationError] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -98,11 +101,22 @@ export function WorkspaceDirectoryClient({ data, publicHost, activeWorkspaceId, 
   }
 
   async function handleSignOut() {
-    if (previewOnly) return;
-    setMenuOpen(false);
-    await signOut();
-    router.replace("/sign-in");
-    router.refresh();
+    if (previewOnly || signOutInFlight.current) return;
+    signOutInFlight.current = true;
+    setSignOutPending(true);
+    setSignOutError(null);
+    try {
+      await signOut();
+      setMenuOpen(false);
+      router.replace("/sign-in");
+      router.refresh();
+    } catch {
+      setSignOutError("Sign out could not be confirmed. Please try again.");
+      setMenuOpen(true);
+    } finally {
+      signOutInFlight.current = false;
+      setSignOutPending(false);
+    }
   }
 
   useEffect(() => {
@@ -156,7 +170,8 @@ export function WorkspaceDirectoryClient({ data, publicHost, activeWorkspaceId, 
             <Link role="menuitem" href="/dashboard/settings/profile" onClick={() => setMenuOpen(false)} className="flex min-h-11 items-center rounded-lg px-3 text-[13px] leading-5 text-[#454555] hover:bg-[#f5f2ff] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2226ca]">Profile &amp; preferences</Link>
             <Link role="menuitem" href="/dashboard/settings/security" onClick={() => setMenuOpen(false)} className="flex min-h-11 items-center rounded-lg px-3 text-[13px] leading-5 text-[#454555] hover:bg-[#f5f2ff] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2226ca]">Security</Link>
             <div className="my-1 border-t border-[#e5e3ee]" />
-            <button role="menuitem" type="button" onClick={() => void handleSignOut()} className="flex min-h-11 w-full items-center rounded-lg px-3 text-left text-[13px] leading-5 text-[#454555] hover:bg-[#f5f2ff] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2226ca]">Sign out</button>
+            {signOutError ? <p role="alert" className="px-3 py-2 text-[12px] leading-4 text-[#b42318]">{signOutError}</p> : null}
+            <button role="menuitem" type="button" disabled={signOutPending} onClick={() => void handleSignOut()} className="flex min-h-11 w-full items-center rounded-lg px-3 text-left text-[13px] leading-5 text-[#454555] hover:bg-[#f5f2ff] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2226ca] disabled:cursor-wait disabled:opacity-60">{signOutPending ? "Signing out…" : "Sign out"}</button>
           </div> : null}
         </div>
       </header>

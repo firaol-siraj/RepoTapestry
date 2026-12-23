@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { connection } from "next/server";
+import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { AuthShell } from "@/components/auth/auth-shell";
 import { authFontClassName } from "@/app/auth-fonts";
@@ -31,6 +32,9 @@ async function AcceptInvitationContent({ params }: { params: Promise<{ token: st
         <Link href={`/sign-up?next=${encodeURIComponent(nextPath)}`} className="flex w-full items-center justify-center rounded-lg border border-zinc-300 bg-white px-4 py-2.5 text-sm font-medium text-zinc-900 transition-colors hover:bg-zinc-50">Create account</Link>
       </div>
     </AuthShell>;
+  }
+  if (!session.user.emailVerified) {
+    redirect(`/verify-email?next=${encodeURIComponent(nextPath)}`);
   }
   return <AuthShell fontClassName={authFontClassName} title="Accept workspace invitation" subtitle="Join the workspace associated with this invitation." footer={<Link href="/dashboard" className="font-medium text-zinc-900 underline-offset-4 hover:underline">Return to RepoTapestry</Link>}><InvitationAccept token={token} /></AuthShell>;
 }

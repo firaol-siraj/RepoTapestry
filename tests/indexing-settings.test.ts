@@ -13,6 +13,8 @@ describe("Indexing settings operations", () => {
     const audit: unknown[] = [];
     const now = new Date("2026-12-18T08:00:01.000Z");
     const tx = {
+      $queryRaw: async () => [],
+      workspaceMember: { findUnique: async () => ({ role: "ADMIN" }) },
       workspace: {
         updateMany: async ({ where }: { where: { updatedAt: Date } }) => {
           assert.equal(where.updatedAt.toISOString(), VERSION);
@@ -38,7 +40,7 @@ describe("Indexing settings operations", () => {
     const staleDb = {
       workspaceMember: { findUnique: async () => ({ role: "OWNER" }) },
       workspace: { findUnique: async () => ({ historyRetentionDays: 90 }) },
-      $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ workspace: { updateMany: async () => ({ count: 0 }) } }),
+      $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ $queryRaw: async () => [], workspaceMember: { findUnique: async () => ({ role: "OWNER" }) }, workspace: { updateMany: async () => ({ count: 0 }) } }),
     } as never;
     await assert.rejects(updateWorkspaceIndexingSettings("owner-a", "ws-a", input, staleDb), (error: unknown) => error instanceof ServiceError && error.statusCode === 409);
 
@@ -53,17 +55,26 @@ describe("Indexing settings operations", () => {
   it("queues only workspace-default repositories and writes an affected-count audit", async () => {
     const audit: unknown[] = [];
     let activeCountCalls = 0;
-    const db = {
+    const tx = {
+      $queryRaw: async () => [],
       workspaceMember: { findUnique: async () => ({ role: "OWNER" }) },
-      repository: { findMany: async () => [
-        { id: "repo-a", owner: "acme", name: "repo-a", fullName: "acme/repo-a", externalId: null },
-        { id: "repo-b", owner: "acme", name: "repo-b", fullName: "acme/repo-b", externalId: null },
-      ] },
+      repository: { findMany: async (args?: { where?: { id?: { in?: string[] } } }) => {
+        const repositories = [
+          { id: "repo-a", owner: "acme", name: "repo-a", fullName: "acme/repo-a", externalId: null, syncUserId: "owner-a" },
+          { id: "repo-b", owner: "acme", name: "repo-b", fullName: "acme/repo-b", externalId: null, syncUserId: "owner-a" },
+        ];
+        return args?.where?.id?.in ? repositories.filter(({ id }) => args.where!.id!.in!.includes(id)) : repositories;
+      } },
       repositoryIndexJob: {
         count: async () => ++activeCountCalls === 1 ? 0 : 1,
         createMany: async ({ data }: { data: readonly { repositoryId: string }[] }) => ({ count: data.length }),
       },
       workspaceAuditLog: { create: async ({ data }: { data: unknown }) => { audit.push(data); } },
+    };
+    const db = {
+      workspaceMember: { findUnique: async () => ({ role: "OWNER" }) },
+      repository: { findMany: async () => tx.repository.findMany({ where: {} }) },
+      $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(tx),
     } as never;
     const result = await queueWorkspaceReindex("owner-a", "ws-a", db, {
       getAccessToken: async () => "oauth-token",

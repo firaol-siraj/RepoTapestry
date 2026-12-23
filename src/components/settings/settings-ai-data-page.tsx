@@ -212,9 +212,9 @@ export function SettingsAIDataPage({
                   <p>Excluded repositories remain searchable in Code Search, but cannot be used as the scope for AI Investigations.</p>
                 </SettingsDefinitionRow>
                 <SettingsDefinitionRow label="File exclusions">
-                  <p className="text-settings-ink">Built-in retrieval exclusions</p>
-                  <p>Binary files, ignored build and vendor paths, lockfiles, secret-looking paths and text files over {indexedTextLimitLabel} are excluded. Workspace glob patterns are not configured yet; pattern controls are planned for Indexing.</p>
-                  <span aria-disabled="true" title="Indexing settings are coming soon" className="inline-block cursor-not-allowed pt-1 text-[12px] leading-4 font-medium text-settings-muted">Indexing settings · Coming soon</span>
+                  <p className="text-settings-ink">{data.indexingExclusions.skipBuiltIns ? "Built-in exclusions are enabled" : "Optional built-in exclusions are disabled"}</p>
+                  <p>Secret-looking paths and text files over {indexedTextLimitLabel} are always excluded. {data.indexingExclusions.skipBuiltIns ? "Binary files, lockfiles, minified files and configured build or vendor paths are also excluded." : "Other built-in file exclusions are currently disabled."} {data.workspacePatternsConfigured ? "Workspace exclusion patterns are also enforced during retrieval." : "No workspace exclusion patterns are configured."}</p>
+                  <a href={`/dashboard/settings/indexing?workspace=${encodeURIComponent(data.workspace.id)}`} className="inline-block pt-1 text-[12px] leading-4 font-medium text-settings-accent hover:underline">Indexing settings</a>
                 </SettingsDefinitionRow>
               </SettingsDefinitionList>
             </section>

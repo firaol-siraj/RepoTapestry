@@ -11,8 +11,10 @@ import { ServiceError } from "../src/lib/services/errors";
 
 function accessDb(role: "OWNER" | "ADMIN" | "MEMBER" | null) {
   const findUnique = async () => role ? { id: "membership-1", workspaceId: "workspace-1", userId: "user-1", role } : null;
+  const tx = { $queryRaw: async () => [], workspaceMember: { findUnique } };
   const db = {
     workspaceMember: { findUnique },
+    $transaction: async <T>(callback: (transaction: typeof tx) => Promise<T>) => callback(tx),
   };
   return db as unknown as PrismaExecutor;
 }
@@ -46,7 +48,7 @@ describe("Members settings access", () => {
 
   it("returns not found for non-members on invitation endpoints", async () => {
     await assert.rejects(
-      () => listWorkspaceInvitations("user-outsider", "workspace-secret", "ALL", accessDb(null)),
+      () => listWorkspaceInvitations("user-outsider", "workspace-secret", "ALL", {}, accessDb(null)),
       (error: unknown) => error instanceof ServiceError && error.statusCode === 404,
     );
   });
@@ -62,6 +64,7 @@ describe("Members settings access", () => {
         update: async (args: unknown) => { calls.push({ method: "update", args }); return {}; },
       },
       workspace: { findUnique: async () => ({ slug: "acme-eng" }) },
+      workspaceInvitation: { updateMany: async (args: unknown) => { calls.push({ method: "invitationUpdateMany", args }); return { count: 1 }; } },
       workspaceAuditLog: { create: async (args: unknown) => { calls.push({ method: "audit", args }); return {}; } },
     };
     const db = {
@@ -76,8 +79,9 @@ describe("Members settings access", () => {
     assert.deepEqual(result, { previousOwnerId: "owner-membership", newOwnerId: "target-membership" });
     assert.equal(calls[0]?.method, "updateMany");
     assert.equal(calls[1]?.method, "update");
-    assert.equal(calls[2]?.method, "audit");
-    const audit = calls[2]?.args as { data: Record<string, unknown> };
+    assert.equal(calls[2]?.method, "invitationUpdateMany");
+    assert.equal(calls[3]?.method, "audit");
+    const audit = calls[3]?.args as { data: Record<string, unknown> };
     assert.deepEqual(audit.data, {
       id: audit.data.id,
       workspaceId: "workspace-1",

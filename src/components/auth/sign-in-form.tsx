@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { signIn } from "@/lib/auth-client";
 import { authProviderErrorMessage } from "@/lib/auth/provider-error";
+import { PENDING_AUTH_EMAIL_KEY } from "@/lib/auth/pending-email";
 import { GitHubMark } from "@/components/auth/github-mark";
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -13,6 +14,7 @@ interface SignInFormProps {
   nextPath?: string;
   invitationEmail?: string;
   githubEnabled?: boolean;
+  emailDeliveryAvailable?: boolean;
   providerError?: string;
   preview?: boolean;
 }
@@ -21,7 +23,7 @@ function completionUrl(nextPath: string) {
   return `/auth/complete?next=${encodeURIComponent(nextPath)}`;
 }
 
-export function SignInForm({ nextPath = "/dashboard", invitationEmail, githubEnabled = false, providerError, preview = false }: SignInFormProps) {
+export function SignInForm({ nextPath = "/dashboard", invitationEmail, githubEnabled = false, emailDeliveryAvailable = true, providerError, preview = false }: SignInFormProps) {
   const router = useRouter();
   const [email, setEmail] = useState(invitationEmail ?? "");
   const [password, setPassword] = useState("");
@@ -62,9 +64,19 @@ export function SignInForm({ nextPath = "/dashboard", invitationEmail, githubEna
     try {
       const result = await signIn.email({ email: normalizedEmail, password });
       if (result.error) {
-        setError(result.error.status === 429
-          ? "Too many attempts. Try again in a few minutes."
-          : "Incorrect email or password.");
+        const code = String(result.error.code ?? "").toUpperCase();
+        if (code === "EMAIL_NOT_VERIFIED" || result.error.message?.toLowerCase().includes("email is not verified")) {
+          if (emailDeliveryAvailable) {
+            window.sessionStorage.setItem(PENDING_AUTH_EMAIL_KEY, normalizedEmail);
+            router.push(`/verify-email?next=${encodeURIComponent(nextPath)}`);
+            return;
+          }
+          setError("This email needs verification, but email delivery is not configured for this deployment.");
+        } else {
+          setError(result.error.status === 429
+            ? "Too many attempts. Try again in a few minutes."
+            : "Incorrect email or password.");
+        }
         return;
       }
       router.push(completionUrl(nextPath));
@@ -126,7 +138,7 @@ export function SignInForm({ nextPath = "/dashboard", invitationEmail, githubEna
           {emailInvalid ? <p id="auth-email-error" className="auth-field-error">{fieldError}</p> : null}
         </div>
         <div className="auth-field">
-          <div className="auth-label-row"><label className="auth-label" htmlFor="auth-password">Password</label></div>
+          <div className="auth-label-row"><label className="auth-label" htmlFor="auth-password">Password</label><a className="auth-link" href="/forgot-password">Forgot password?</a></div>
           <div className="auth-input-wrap">
             <input id="auth-password" name="password" type={showPassword ? "text" : "password"} autoComplete="current-password" required value={password} onChange={(event) => { setPassword(event.target.value); setFieldError(null); }} aria-invalid={passwordInvalid} aria-describedby={passwordInvalid ? "auth-password-error" : undefined} className="auth-input" placeholder="Enter your password" />
             <button type="button" className="auth-eye" aria-label={showPassword ? "Hide password" : "Show password"} aria-pressed={showPassword} onClick={() => setShowPassword((value) => !value)}><span aria-hidden="true">{showPassword ? <EyeOff size={17} /> : <Eye size={17} />}</span></button>

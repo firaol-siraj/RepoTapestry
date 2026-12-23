@@ -143,10 +143,16 @@ export async function getRepositoryEvolutionRevisionDetail(
   workspaceId: string,
   repositoryId: string,
   revisionId: string,
+  deps: {
+    readonly db?: typeof prisma;
+    readonly canRead?: typeof canUserReadRepository;
+    readonly accessDeps?: RepositoryAccessDeps;
+  } = {},
 ): Promise<RepositoryEvolutionRevisionDetail> {
-  const repository = await requireReadableEvolutionRepository(actorUserId, workspaceId, repositoryId);
+  const db = deps.db ?? prisma;
+  const repository = await requireReadableEvolutionRepository(actorUserId, workspaceId, repositoryId, deps);
 
-  const revision = await prisma.repositoryRevision.findFirst({
+  const revision = await db.repositoryRevision.findFirst({
     where: { id: revisionId, repositoryId },
     select: {
       id: true,
@@ -217,7 +223,7 @@ export async function getRepositoryEvolutionRevisionDetail(
 
   const paths = [...changedPaths];
   const investigationRows = paths.length
-    ? await prisma.investigation.findMany({
+    ? await db.investigation.findMany({
         where: {
           repositoryId,
           citations: { some: { filePath: { in: paths } } },

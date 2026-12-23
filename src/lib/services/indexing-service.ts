@@ -22,7 +22,7 @@ import type {
 import { buildModuleArchitectureGraph } from "@/lib/architecture/module-classifier";
 import { checkoutAndParseRepository } from "@/lib/parsing/repository-parse-service";
 import { ServiceError } from "@/lib/services/errors";
-import { requireWorkspaceMembership } from "@/lib/services/workspace-service";
+import { lockWorkspaceForMutation, requireWorkspaceMembership } from "@/lib/services/workspace-service";
 import type { GitCheckoutSource } from "@/lib/validation/git-checkout";
 import {
   indexRepositorySchema,
@@ -130,6 +130,29 @@ export interface IndexingServiceDeps {
   };
   /** Rebuild a READY current revision after workspace indexing settings change. */
   readonly forceReindex?: boolean;
+}
+
+async function authorizeIndexWrite(
+  tx: Prisma.TransactionClient,
+  actorUserId: string,
+  workspaceId: string,
+  repositoryId: string,
+  syncUserId: string,
+) {
+  await lockWorkspaceForMutation(tx, workspaceId);
+  await requireWorkspaceMembership(tx, actorUserId, workspaceId, "INDEX_REPOSITORIES");
+  const syncMembership = await tx.workspaceMember.findUnique({
+    where: { workspaceId_userId: { workspaceId, userId: syncUserId } },
+    select: { id: true },
+  });
+  if (!syncMembership) {
+    throw new ServiceError("FORBIDDEN", 403, "The assigned GitHub account is no longer a workspace member.");
+  }
+  const currentRepository = await tx.repository.findUnique({
+    where: { id_workspaceId: { id: repositoryId, workspaceId } },
+  });
+  if (!currentRepository) throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
+  return currentRepository;
 }
 
 export interface RecoverIndexingLockOptions {
@@ -338,18 +361,14 @@ export async function indexWorkspaceRepository(
     ? deps.checkoutSource.userId
     : actorUserId;
 
-  const previousIndexingStatus = repository.indexingStatus;
   const lockTimestamp = new Date();
-  const lockResult = await db.repository.updateMany({
-    where: {
-      id: repositoryId,
-      workspaceId,
-      indexingStatus: { not: "INDEXING" },
-    },
-    data: {
-      indexingStatus: "INDEXING",
-      indexingHeartbeatAt: lockTimestamp,
-    },
+  const lockResult = await db.$transaction(async (tx) => {
+    const current = await authorizeIndexWrite(tx, actorUserId, workspaceId, repositoryId, designatedSyncUserId);
+    const result = await tx.repository.updateMany({
+      where: { id: repositoryId, workspaceId, indexingStatus: { not: "INDEXING" } },
+      data: { indexingStatus: "INDEXING", indexingHeartbeatAt: lockTimestamp },
+    });
+    return { count: result.count, previousIndexingStatus: current.indexingStatus };
   });
 
   if (lockResult.count === 0) {
@@ -360,6 +379,7 @@ export async function indexWorkspaceRepository(
     );
   }
 
+  const currentPreviousIndexingStatus = lockResult.previousIndexingStatus;
   let lockAcquired = true;
   let restorePreviousStatusOnError = false;
   let writtenSnapshotKey: string | null = null;
@@ -370,17 +390,10 @@ export async function indexWorkspaceRepository(
     heartbeatTimer = setInterval(() => {
       if (heartbeatInFlight) return;
       heartbeatInFlight = true;
-      void db.repository
-        .updateMany({
-          where: {
-            id: repositoryId,
-            workspaceId,
-            indexingStatus: "INDEXING",
-          },
-          data: {
-            indexingHeartbeatAt: new Date(),
-          },
-        })
+      void db.$transaction(async (tx) => {
+        await authorizeIndexWrite(tx, actorUserId, workspaceId, repositoryId, designatedSyncUserId);
+        return tx.repository.updateMany({ where: { id: repositoryId, workspaceId, indexingStatus: "INDEXING" }, data: { indexingHeartbeatAt: new Date() } });
+      })
         .catch(() => {})
         .finally(() => {
           heartbeatInFlight = false;
@@ -430,18 +443,9 @@ export async function indexWorkspaceRepository(
       }
 
       if (!deps.forceReindex) {
-        await db.repository.update({
-          where: {
-            id_workspaceId: {
-              id: repositoryId,
-              workspaceId,
-            },
-          },
-          data: {
-            indexingStatus: "READY",
-            indexingHeartbeatAt: null,
-              syncUserId: designatedSyncUserId,
-          },
+        await db.$transaction(async (tx) => {
+          await authorizeIndexWrite(tx, actorUserId, workspaceId, repositoryId, designatedSyncUserId);
+          await tx.repository.update({ where: { id_workspaceId: { id: repositoryId, workspaceId } }, data: { indexingStatus: "READY", indexingHeartbeatAt: null, syncUserId: designatedSyncUserId } });
         });
         lockAcquired = false;
 
@@ -500,6 +504,7 @@ export async function indexWorkspaceRepository(
     writtenSnapshotKey = snapshotMeta.storageKey;
 
     const persisted = await db.$transaction(async (tx) => {
+      await authorizeIndexWrite(tx, actorUserId, workspaceId, repositoryId, designatedSyncUserId);
       const revision = existingRevision
         ? await tx.repositoryRevision.update({
             where: { id: existingRevision.id },
@@ -841,20 +846,12 @@ export async function indexWorkspaceRepository(
 
     if (lockAcquired) {
       const targetStatus: IndexingStatus = restorePreviousStatusOnError
-        ? previousIndexingStatus
+        ? currentPreviousIndexingStatus
         : "FAILED";
-      await db.repository
-        .updateMany({
-          where: {
-            id: repositoryId,
-            workspaceId,
-            indexingStatus: "INDEXING",
-          },
-          data: {
-            indexingStatus: targetStatus,
-            indexingHeartbeatAt: null,
-          },
-        })
+      await db.$transaction(async (tx) => {
+        await authorizeIndexWrite(tx, actorUserId, workspaceId, repositoryId, designatedSyncUserId);
+        await tx.repository.updateMany({ where: { id: repositoryId, workspaceId, indexingStatus: "INDEXING" }, data: { indexingStatus: targetStatus, indexingHeartbeatAt: null } });
+      })
         .catch(() => {});
     }
 
@@ -929,20 +926,13 @@ export async function recoverStuckIndexingLock(
     );
   }
 
-  const updated = await db.repository.updateMany({
-    where: {
-      id: repositoryId,
-      workspaceId,
-      indexingStatus: "INDEXING",
-      indexingHeartbeatAt: {
-        not: null,
-        lt: staleBefore,
-      },
-    },
-    data: {
-      indexingStatus: "FAILED",
-      indexingHeartbeatAt: null,
-    },
+  const updated = await db.$transaction(async (tx) => {
+    await lockWorkspaceForMutation(tx, workspaceId);
+    await requireWorkspaceMembership(tx, actorUserId, workspaceId, "INDEX_REPOSITORIES");
+    return tx.repository.updateMany({
+      where: { id: repositoryId, workspaceId, indexingStatus: "INDEXING", indexingHeartbeatAt: { not: null, lt: staleBefore } },
+      data: { indexingStatus: "FAILED", indexingHeartbeatAt: null },
+    });
   });
 
   if (updated.count === 0) {

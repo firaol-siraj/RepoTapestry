@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { signIn, signUp } from "@/lib/auth-client";
 import { getPasswordChecks, validatePassword } from "@/lib/auth/password-policy";
+import { PENDING_AUTH_EMAIL_KEY } from "@/lib/auth/pending-email";
 import { authProviderErrorMessage } from "@/lib/auth/provider-error";
 import { GitHubMark } from "@/components/auth/github-mark";
 
@@ -16,6 +17,7 @@ interface SignUpFormProps {
   nextPath?: string;
   invitationEmail?: string;
   githubEnabled?: boolean;
+  emailDeliveryAvailable?: boolean;
   providerError?: string;
   preview?: boolean;
 }
@@ -24,7 +26,7 @@ function completionUrl(nextPath: string) {
   return `/auth/complete?next=${encodeURIComponent(nextPath)}`;
 }
 
-export function SignUpForm({ nextPath = "/dashboard", invitationEmail, githubEnabled = false, providerError, preview = false }: SignUpFormProps) {
+export function SignUpForm({ nextPath = "/dashboard", invitationEmail, githubEnabled = false, emailDeliveryAvailable = true, providerError, preview = false }: SignUpFormProps) {
   const router = useRouter();
   const [name, setName] = useState("");
   const [email, setEmail] = useState(invitationEmail ?? "");
@@ -96,7 +98,8 @@ export function SignUpForm({ nextPath = "/dashboard", invitationEmail, githubEna
         requestAnimationFrame(() => bannerRef.current?.focus());
         return;
       }
-      router.push(completionUrl(nextPath));
+      if (typeof window !== "undefined") window.sessionStorage.setItem(PENDING_AUTH_EMAIL_KEY, normalizedEmail);
+      router.push(`/verify-email?next=${encodeURIComponent(nextPath)}`);
       router.refresh();
     } catch {
       setError("We couldn’t create your account. Check your connection and try again.");
@@ -140,6 +143,7 @@ export function SignUpForm({ nextPath = "/dashboard", invitationEmail, githubEna
       </header>
 
       {error ? <div ref={bannerRef} tabIndex={-1} role="alert" aria-live="polite" className="auth-error-banner">{error}</div> : null}
+      {!emailDeliveryAvailable ? <p role="status" className="auth-form-note">Email delivery is not configured for this deployment. Email sign-up is unavailable right now.</p> : null}
       <form onSubmit={submit} noValidate className="auth-form-fields">
         <div className="auth-field">
           <label className="auth-label" htmlFor="auth-name">Full name</label>
@@ -174,7 +178,7 @@ export function SignUpForm({ nextPath = "/dashboard", invitationEmail, githubEna
           </div>
           {errors.confirmPassword ? <p id="auth-confirm-error" className="auth-field-error">{errors.confirmPassword}</p> : null}
         </div>
-        <button type="submit" className="auth-submit-button" disabled={busy !== null}>
+        <button type="submit" className="auth-submit-button" disabled={busy !== null || !emailDeliveryAvailable}>
           {busy === "email" ? <LoaderCircle className="auth-spinner" size={16} aria-hidden="true" /> : null}
           {busy === "email" ? "Creating account…" : "Create account"}
         </button>

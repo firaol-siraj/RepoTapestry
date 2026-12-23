@@ -22,7 +22,7 @@
     "visual:workspaces": "node scripts/workspaces-visual.mjs",
     "e2e:settings-members": "node scripts/settings-members-e2e.mjs",
     "test": "DATABASE_URL=postgresql://test:test@localhost:5432/repotapestry_test tsx --conditions=react-server --test tests/*.test.ts",
-    "test:pg": "tsx --conditions=react-server --test tests/postgres/*.test.ts"
+    "test:pg": "tsx --conditions=react-server --test --test-concurrency=1 tests/postgres/*.test.ts"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.10.1",

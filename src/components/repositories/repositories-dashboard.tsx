@@ -69,6 +69,7 @@ function formatCommit(commit: string | null): string {
 function needsAttention(repository: RepositoryOverviewItem): boolean {
   return repository.indexingStatus === "FAILED"
     || repository.indexingStatus === "PENDING"
+    || repository.isOutOfDate
     || repository.graphAlignment === "mismatched";
 }
 
@@ -80,8 +81,11 @@ function RepositoryStatusBadge({ repository, busy = false }: { repository: Repos
   if (busy || repository.indexingStatus === "INDEXING") {
     return <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[#c9c8ff] bg-[#f2f1ff] px-3 py-1.5 text-xs font-medium text-[#3029c9]" aria-label="Indexing. Completion percentage is not recorded."><RefreshCw aria-hidden="true" className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />Indexing</span>;
   }
-  if (repository.indexingStatus === "READY" && repository.graphAlignment === "mismatched") {
+  if (repository.indexingStatus === "READY" && repository.isOutOfDate) {
     return <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[#ffdc81] bg-[#fff9e9] px-3 py-1.5 text-xs font-medium text-[#9a4700]"><CircleAlert aria-hidden="true" className="h-3.5 w-3.5" />Out of date</span>;
+  }
+  if (repository.indexingStatus === "READY" && repository.graphAlignment === "mismatched") {
+    return <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[#ffdc81] bg-[#fff9e9] px-3 py-1.5 text-xs font-medium text-[#9a4700]"><CircleAlert aria-hidden="true" className="h-3.5 w-3.5" />Index mismatch</span>;
   }
   if (repository.indexingStatus === "READY") {
     return <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-[#9eebca] bg-[#effcf6] px-3 py-1.5 text-xs font-medium text-[#087858]"><CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5" />Ready</span>;
@@ -251,13 +255,19 @@ function indexingInformation(repository: RepositoryOverviewItem): string {
   if (repository.indexingStatus === "PENDING" || !repository.commit) {
     return "No completed index is stored yet. Start indexing to create the first repository snapshot.";
   }
+  if (repository.isOutOfDate) {
+    return `Indexed commit ${commit} on ${branch}, but the last checked remote branch head differs. ${repository.remoteHeadCheckedAt ? `The remote head was checked ${relativeTime(repository.remoteHeadCheckedAt)}.` : "The remote head differs from the indexed revision."}`;
+  }
+  const remoteFreshness = repository.remoteHeadCheckedAt
+    ? `The remote branch head was last checked ${relativeTime(repository.remoteHeadCheckedAt)} and matched the indexed revision.`
+    : "Remote-head freshness is unknown because no remote head check is stored.";
   if (repository.graphAlignment === "matched") {
-    return `Indexed commit ${commit} on ${branch}. The stored graph and symbol index match that revision${repository.snapshotNodeCount === null ? "" : ` (${repository.snapshotNodeCount.toLocaleString()} graph nodes)`}. Remote-head freshness is not stored, so this repository is not marked out of date.`;
+    return `Indexed commit ${commit} on ${branch}. The stored graph and symbol index match that revision${repository.snapshotNodeCount === null ? "" : ` (${repository.snapshotNodeCount.toLocaleString()} graph nodes)`}. ${remoteFreshness}`;
   }
   if (repository.graphAlignment === "mismatched") {
-    return `Indexed commit ${commit} on ${branch}. The live graph has ${repository.graphNodeCount.toLocaleString()} nodes and the revision snapshot has ${repository.snapshotNodeCount?.toLocaleString() ?? "an unknown count"}, so the graph does not match the indexed revision.`;
+    return `Indexed commit ${commit} on ${branch}. The live graph has ${repository.graphNodeCount.toLocaleString()} nodes and the revision snapshot has ${repository.snapshotNodeCount?.toLocaleString() ?? "an unknown count"}, so the graph does not match the indexed revision. ${remoteFreshness}`;
   }
-  return `Indexed commit ${commit} on ${branch}. No snapshot was available to confirm that the live graph still matches this revision. Remote-head freshness is not stored.`;
+  return `Indexed commit ${commit} on ${branch}. No snapshot was available to confirm that the live graph still matches this revision. ${remoteFreshness}`;
 }
 
 function RepositoryInspector({
@@ -278,7 +288,7 @@ function RepositoryInspector({
     ? "Retry indexing"
     : repository.indexingStatus === "PENDING"
       ? "Start indexing"
-      : repository.graphAlignment === "mismatched"
+      : repository.isOutOfDate || repository.graphAlignment === "mismatched"
         ? "Update index"
         : null;
   const showIndexAction = indexLabel !== null && repository.indexingStatus !== "INDEXING";
@@ -421,7 +431,7 @@ export function RepositoriesDashboard({
     const filtered = repositories.filter((repository) => {
       const matchesQuery = !normalizedQuery || `${repository.name} ${repository.owner} ${repository.fullName} ${repository.branch ?? repository.defaultBranch}`.toLowerCase().includes(normalizedQuery);
       const matchesFilter = filter === "all"
-        || (filter === "ready" && repository.indexingStatus === "READY" && repository.graphAlignment !== "mismatched")
+        || (filter === "ready" && repository.indexingStatus === "READY" && !repository.isOutOfDate && repository.graphAlignment !== "mismatched")
         || (filter === "indexing" && repository.indexingStatus === "INDEXING")
         || (filter === "attention" && needsAttention(repository));
       return matchesQuery && matchesFilter;
@@ -434,9 +444,9 @@ export function RepositoriesDashboard({
     });
   }, [repositories, query, filter, sort]);
 
-  const readyCount = repositories.filter((repository) => repository.indexingStatus === "READY" && repository.graphAlignment !== "mismatched").length;
+  const readyCount = repositories.filter((repository) => repository.indexingStatus === "READY" && !repository.isOutOfDate && repository.graphAlignment !== "mismatched").length;
   const indexingCount = repositories.filter((repository) => repository.indexingStatus === "INDEXING").length;
-  const outOfDateCount = repositories.filter((repository) => repository.graphAlignment === "mismatched").length;
+  const outOfDateCount = repositories.filter((repository) => repository.isOutOfDate).length;
   const failedCount = repositories.filter((repository) => repository.indexingStatus === "FAILED").length;
   const notIndexedCount = repositories.filter((repository) => repository.indexingStatus === "PENDING").length;
   const indexedCount = repositories.filter((repository) => repository.indexedFileCount !== null).length;
@@ -515,8 +525,11 @@ export function RepositoriesDashboard({
     if (repository.indexingStatus === "FAILED") {
       return [{ id: `failed-${repository.id}`, title: "Index failed", detail: repository.revisionErrorMessage ?? `${repository.fullName} could not be indexed.`, time: relativeTime(repository.activityAt), kind: "indexing" as const }];
     }
+    if (repository.isOutOfDate) {
+      return [{ id: `stale-${repository.id}`, title: "Repository out of date", detail: `${repository.fullName} has a checked remote branch head that differs from the indexed commit.`, time: relativeTime(repository.activityAt), kind: "change" as const }];
+    }
     if (repository.graphAlignment === "mismatched") {
-      return [{ id: `stale-${repository.id}`, title: "Repository out of date", detail: `${repository.fullName} graph does not match the indexed revision.`, time: relativeTime(repository.activityAt), kind: "change" as const }];
+      return [{ id: `mismatch-${repository.id}`, title: "Index mismatch", detail: `${repository.fullName} graph does not match the indexed revision snapshot.`, time: relativeTime(repository.activityAt), kind: "change" as const }];
     }
     return [];
   }), [repositories]);
@@ -559,7 +572,6 @@ export function RepositoriesDashboard({
         workspaceName={workspace?.name ?? "No workspace"}
         workspaceId={workspace?.id}
         isDemoWorkspace={false}
-        settingsHref="/dashboard#workspace-settings"
         evolutionHref={`/dashboard/evolution?workspace=${encodeURIComponent(workspace?.id ?? "")}${selectedRepository ? `&repo=${encodeURIComponent(selectedRepository.id)}` : ""}`}
         onToggleCollapsed={() => setSidebarCollapsed((current) => !current)}
         onCloseMobile={() => setMobileSidebarOpen(false)}

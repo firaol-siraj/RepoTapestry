@@ -21,7 +21,7 @@ import {
   filterReadableRepositoriesForUser,
   type RepositoryAccessDeps,
 } from "@/lib/services/repository-access-service";
-import { listWorkspacesForUser, requireWorkspaceMembership } from "@/lib/services/workspace-service";
+import { listWorkspacesForUser, lockWorkspaceForMutation, requireWorkspaceMembership } from "@/lib/services/workspace-service";
 import { can, type SettingsRole } from "@/lib/settings/permissions";
 
 export const AI_INVESTIGATIONS_DISABLED_MESSAGE =
@@ -517,6 +517,47 @@ export async function createAndStartInvestigation(
   let created: { id: string };
   try {
     created = await db.$transaction(async (tx) => {
+      await lockWorkspaceForMutation(tx, repo.workspaceId);
+      await requireWorkspaceMembership(tx, actorUserId, repo.workspaceId, "RUN_AI_INVESTIGATIONS");
+      const currentWorkspace = await tx.workspace.findUnique({
+        where: { id: repo.workspaceId },
+        select: { aiInvestigationsEnabled: true },
+      });
+      if (!currentWorkspace?.aiInvestigationsEnabled) {
+        throw new ServiceError("FORBIDDEN", 403, AI_INVESTIGATIONS_DISABLED_MESSAGE);
+      }
+      const currentRepository = await tx.repository.findUnique({
+        where: { id_workspaceId: { id: repo.id, workspaceId: repo.workspaceId } },
+        select: {
+          aiExcluded: true,
+          indexingStatus: true,
+          contentIndexedAt: true,
+          contentCommitSha: true,
+          currentRevisionId: true,
+          defaultBranch: true,
+          currentRevision: { select: { commitSha: true, branch: true } },
+        },
+      });
+      if (!currentRepository) throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
+      if (currentRepository.aiExcluded) {
+        throw new ServiceError("FORBIDDEN", 403, AI_REPOSITORY_EXCLUDED_MESSAGE);
+      }
+      const currentCommitSha = currentRepository.contentCommitSha ?? currentRepository.currentRevision?.commitSha ?? null;
+      if (currentRepository.indexingStatus !== "READY" || !currentRepository.contentIndexedAt || !currentCommitSha || !currentRepository.currentRevisionId) {
+        throw new ServiceError(
+          "PRECONDITION_FAILED",
+          412,
+          "Repository index is not ready. Index the repository before running an investigation.",
+        );
+      }
+      const currentBranch = currentRepository.currentRevision?.branch ?? currentRepository.defaultBranch;
+      if (input.ref && input.ref !== currentBranch) {
+        throw new ServiceError(
+          "PRECONDITION_FAILED",
+          412,
+          "Only the currently indexed branch can be investigated. Index the selected branch first.",
+        );
+      }
       const [concurrentCount, userDaily, workspaceDaily] = await Promise.all([
         tx.investigation.count({
           where: {
@@ -541,13 +582,13 @@ export async function createAndStartInvestigation(
         data: {
           workspaceId: repo.workspaceId,
           repositoryId: repo.id,
-          revisionId: repo.currentRevisionId,
+          revisionId: currentRepository.currentRevisionId,
           createdById: actorUserId,
           parentId: options.parentId ?? null,
           title: input.question,
           scope: input.scope ?? null,
-          branch: repo.currentRevision?.branch ?? repo.defaultBranch,
-          commitSha,
+          branch: currentBranch,
+          commitSha: currentCommitSha,
           idempotencyKey: input.idempotencyKey ?? null,
           status: "QUEUED",
           stage: "queued",
@@ -1109,8 +1150,19 @@ export async function listInvestigationsForUser(
     where: { repositoryId: { in: readable.map((r) => r.id) } },
     orderBy: { updatedAt: "desc" },
     take: options.limit ?? 30,
-    include: {
+    select: {
+      id: true,
+      repositoryId: true,
+      title: true,
+      parentId: true,
+      branch: true,
+      commitSha: true,
+      status: true,
+      evidenceChanged: true,
+      updatedAt: true,
+      creatorMembershipRemovedAt: true,
       repository: { select: { id: true, workspaceId: true, fullName: true, defaultBranch: true } },
+      createdBy: { select: { name: true } },
       citations: { select: { id: true, filePath: true, startLine: true, endLine: true, contentHash: true, changed: true } },
     },
   });
@@ -1151,6 +1203,7 @@ export async function listInvestigationsForUser(
     repositoryId: r.repository.id,
     parentId: r.parentId,
     question: r.title,
+    creatorLabel: r.creatorMembershipRemovedAt || !r.createdBy ? "Former member" : r.createdBy.name?.trim() || "Workspace member",
     repo: r.repository.fullName,
     branch: r.branch ?? r.repository.defaultBranch,
     commit: r.commitSha,

@@ -153,6 +153,7 @@ function createInMemoryIndexingDb(
 
   function makeExecutor(s: DbState) {
     return {
+      $queryRaw: async () => [],
       workspaceMember: {
         findUnique: async ({
           where,
@@ -174,11 +175,12 @@ function createInMemoryIndexingDb(
           where: { id_workspaceId: { id: string; workspaceId: string } };
         }) => {
           const { id, workspaceId } = where.id_workspaceId;
-          return (
+          const repository = (
             s.repositories.find(
               (r) => r.id === id && r.workspaceId === workspaceId,
             ) ?? null
           );
+          return repository ? { ...repository } : null;
         },
         updateMany: async ({
           where,
@@ -528,7 +530,7 @@ function createInMemoryIndexingDb(
       };
       const result = await fn(makeExecutor(cloned));
       Object.assign(state, cloned);
-      if (options.failAfterCommit) {
+      if (options.failAfterCommit && cloned.repositories.some((repo) => repo.indexingStatus === "READY")) {
         throw new Error("Simulated post-commit connection drop");
       }
       return result;
@@ -769,7 +771,7 @@ describe("indexing-service", () => {
         },
       });
 
-      // Case A: Transaction rolls back -> snapshot is deleted and status = FAILED
+      // Case A: Lock-claim transaction fails -> no lock was acquired and no snapshot is written.
       const rollbackDb = createInMemoryIndexingDb(
         {
           members: [
@@ -793,7 +795,7 @@ describe("indexing-service", () => {
           },
         ),
       );
-      assert.equal(rollbackDb.state.repositories[0].indexingStatus, "FAILED");
+      assert.equal(rollbackDb.state.repositories[0].indexingStatus, "PENDING");
       assert.equal(rollbackDb.state.repositories[0].indexingHeartbeatAt, null);
       assert.equal((await fs.readdir(snapDir)).length, 0);
 

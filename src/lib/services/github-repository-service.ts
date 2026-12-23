@@ -14,6 +14,7 @@ import type {
 } from "@/lib/services/repository-service";
 import {
   isUniqueConstraintError,
+  lockWorkspaceForMutation,
   requireWorkspaceMembership,
   type PrismaExecutor,
 } from "@/lib/services/workspace-service";
@@ -92,18 +93,22 @@ export async function importGitHubRepositoryToWorkspace(
   );
 
   try {
-    const repo = await db.repository.create({
-      data: {
-        workspaceId,
-        syncUserId: actorUserId,
-        provider: "GITHUB",
-        externalId: remoteRepo.externalId,
-        owner: remoteRepo.owner,
-        name: remoteRepo.name,
-        fullName: buildFullName(remoteRepo.owner, remoteRepo.name),
-        defaultBranch: remoteRepo.defaultBranch,
-        visibility: remoteRepo.visibility,
-      },
+    const repo = await db.$transaction(async (tx) => {
+      await lockWorkspaceForMutation(tx, workspaceId);
+      await requireWorkspaceMembership(tx, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
+      return tx.repository.create({
+        data: {
+          workspaceId,
+          syncUserId: actorUserId,
+          provider: "GITHUB",
+          externalId: remoteRepo.externalId,
+          owner: remoteRepo.owner,
+          name: remoteRepo.name,
+          fullName: buildFullName(remoteRepo.owner, remoteRepo.name),
+          defaultBranch: remoteRepo.defaultBranch,
+          visibility: remoteRepo.visibility,
+        },
+      });
     });
 
     return {
@@ -188,40 +193,50 @@ export async function syncWorkspaceGitHubRepository(
   }
 
   try {
-    const updated = await db.repository.update({
-      where: {
-        id_workspaceId: {
-          id: repositoryId,
-          workspaceId,
-        },
-      },
-      data: {
-        externalId: remoteRepo.externalId,
-        owner: remoteRepo.owner,
-        name: remoteRepo.name,
-        fullName: buildFullName(remoteRepo.owner, remoteRepo.name),
-        defaultBranch: remoteRepo.defaultBranch,
-        visibility: remoteRepo.visibility,
-      },
-      include: {
-        currentRevision: {
-          select: {
-            id: true,
-            commitSha: true,
-            branch: true,
-            indexingStatus: true,
-            indexedAt: true,
+    const updated = await db.$transaction(async (tx) => {
+      await lockWorkspaceForMutation(tx, workspaceId);
+      await requireWorkspaceMembership(tx, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
+      const current = await tx.repository.findUnique({
+        where: { id_workspaceId: { id: repositoryId, workspaceId } },
+        select: { provider: true },
+      });
+      if (!current) throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
+      if (current.provider !== "GITHUB") throw new ServiceError("BAD_REQUEST", 400, "Only GitHub repositories can be synchronized with GitHub.");
+      return tx.repository.update({
+        where: {
+          id_workspaceId: {
+            id: repositoryId,
+            workspaceId,
           },
         },
-        _count: {
-          select: {
-            revisions: true,
-            graphNodes: true,
-            graphEdges: true,
-            investigations: true,
+        data: {
+          externalId: remoteRepo.externalId,
+          owner: remoteRepo.owner,
+          name: remoteRepo.name,
+          fullName: buildFullName(remoteRepo.owner, remoteRepo.name),
+          defaultBranch: remoteRepo.defaultBranch,
+          visibility: remoteRepo.visibility,
+        },
+        include: {
+          currentRevision: {
+            select: {
+              id: true,
+              commitSha: true,
+              branch: true,
+              indexingStatus: true,
+              indexedAt: true,
+            },
+          },
+          _count: {
+            select: {
+              revisions: true,
+              graphNodes: true,
+              graphEdges: true,
+              investigations: true,
+            },
           },
         },
-      },
+      });
     });
 
     return {

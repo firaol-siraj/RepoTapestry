@@ -237,11 +237,13 @@ export function SettingsDataTable<Row>({
 
 export function SettingsSegmentedControl<Value extends string>({
   label,
+  idPrefix,
   value,
   options,
   onChange,
 }: {
   label: string;
+  idPrefix?: string;
   value: Value;
   options: readonly { value: Value; label: string }[];
   onChange: (value: Value) => void;
@@ -260,7 +262,7 @@ export function SettingsSegmentedControl<Value extends string>({
     <div role="tablist" aria-label={label} onKeyDown={handleKeyDown} className="inline-flex items-center gap-1 rounded-lg border border-settings-outline bg-settings-segment p-1">
       {options.map((option) => {
         const active = option.value === value;
-        return <button key={option.value} type="button" role="tab" aria-selected={active} tabIndex={active ? 0 : -1} data-value={option.value} onClick={() => onChange(option.value)} className={`rounded-md border px-2 py-1 text-[12px] leading-4 font-medium transition-colors duration-[120ms] ease-out ${active ? "border-settings-outline bg-settings-surface text-settings-ink" : "border-transparent text-settings-muted hover:bg-settings-hover"}`}>{option.label}</button>;
+        return <button key={option.value} type="button" role="tab" aria-selected={active} aria-controls={idPrefix ? `${idPrefix}-${option.value}-panel` : undefined} id={idPrefix ? `${idPrefix}-${option.value}-tab` : undefined} tabIndex={active ? 0 : -1} data-value={option.value} onClick={() => onChange(option.value)} className={`rounded-md border px-2 py-1 text-[12px] leading-4 font-medium transition-colors duration-[120ms] ease-out ${active ? "border-settings-outline bg-settings-surface text-settings-ink" : "border-transparent text-settings-muted hover:bg-settings-hover"}`}>{option.label}</button>;
       })}
     </div>
   );

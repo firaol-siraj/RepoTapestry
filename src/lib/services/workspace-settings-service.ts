@@ -14,6 +14,7 @@ import { ServiceError } from "@/lib/services/errors";
 import { can, type SettingsAction, type SettingsRole } from "@/lib/settings/permissions";
 import {
   deleteRepositoriesWithDependencies,
+  lockWorkspaceForMutation,
   type PrismaExecutor,
 } from "@/lib/services/workspace-service";
 import {
@@ -162,27 +163,30 @@ export async function updateWorkspaceGeneralSettings(
   db: typeof prisma = prisma,
 ) {
   const input = updateWorkspaceGeneralSchema.parse(rawInput);
-  await requireSettingsWorkspaceMembership(actorUserId, workspaceId, db, "EDIT_SETTINGS");
   const expectedVersion = parseVersion(input.version);
 
   try {
-    const result = await db.workspace.updateMany({
-      where: { id: workspaceId, updatedAt: expectedVersion },
-      data: {
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.slug !== undefined ? { slug: input.slug } : {}),
-        ...(input.description !== undefined
-          ? { description: input.description }
-          : {}),
-      },
+    await db.$transaction(async (tx) => {
+      await lockWorkspaceForMutation(tx, workspaceId);
+      await requireSettingsWorkspaceMembership(actorUserId, workspaceId, tx, "EDIT_SETTINGS");
+      const result = await tx.workspace.updateMany({
+        where: { id: workspaceId, updatedAt: expectedVersion },
+        data: {
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.slug !== undefined ? { slug: input.slug } : {}),
+          ...(input.description !== undefined
+            ? { description: input.description }
+            : {}),
+        },
+      });
+      if (result.count === 0) {
+        throw new ServiceError(
+          "CONFLICT",
+          409,
+          "Workspace settings changed since you opened this page. Refresh and try again.",
+        );
+      }
     });
-    if (result.count === 0) {
-      throw new ServiceError(
-        "CONFLICT",
-        409,
-        "Workspace settings changed since you opened this page. Refresh and try again.",
-      );
-    }
   } catch (error) {
     if (
       error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -204,7 +208,6 @@ export async function updateWorkspacePreferences(
   accessDeps?: RepositoryAccessDeps,
 ) {
   const input = updateWorkspacePreferencesSchema.parse(rawInput);
-  await requireSettingsWorkspaceMembership(actorUserId, workspaceId, db, "EDIT_SETTINGS");
   const expectedVersion = parseVersion(input.version);
 
   if (input.defaultRepositoryId) {
@@ -223,24 +226,28 @@ export async function updateWorkspacePreferences(
     }
   }
 
-  const result = await db.workspace.updateMany({
-    where: { id: workspaceId, updatedAt: expectedVersion },
-    data: {
-      ...(input.defaultLandingPage !== undefined
-        ? { defaultLandingPage: input.defaultLandingPage }
-        : {}),
-      ...(input.defaultRepositoryId !== undefined
-        ? { defaultRepositoryId: input.defaultRepositoryId }
-        : {}),
-    },
+  await db.$transaction(async (tx) => {
+    await lockWorkspaceForMutation(tx, workspaceId);
+    await requireSettingsWorkspaceMembership(actorUserId, workspaceId, tx, "EDIT_SETTINGS");
+    const result = await tx.workspace.updateMany({
+      where: { id: workspaceId, updatedAt: expectedVersion },
+      data: {
+        ...(input.defaultLandingPage !== undefined
+          ? { defaultLandingPage: input.defaultLandingPage }
+          : {}),
+        ...(input.defaultRepositoryId !== undefined
+          ? { defaultRepositoryId: input.defaultRepositoryId }
+          : {}),
+      },
+    });
+    if (result.count === 0) {
+      throw new ServiceError(
+        "CONFLICT",
+        409,
+        "Workspace settings changed since you opened this page. Refresh and try again.",
+      );
+    }
   });
-  if (result.count === 0) {
-    throw new ServiceError(
-      "CONFLICT",
-      409,
-      "Workspace settings changed since you opened this page. Refresh and try again.",
-    );
-  }
 
   return getWorkspaceGeneralSettings(actorUserId, workspaceId, db, accessDeps);
 }
@@ -349,6 +356,7 @@ export async function deleteWorkspaceWithConfirmation(
   );
 
   const cleanupTaskId = await db.$transaction(async (tx) => {
+    await lockWorkspaceForMutation(tx, workspaceId);
     await requireSettingsWorkspaceMembership(
       actorUserId,
       workspaceId,

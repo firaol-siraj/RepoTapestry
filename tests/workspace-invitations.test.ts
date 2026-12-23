@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import type { prisma as PrismaClient } from "../src/lib/prisma";
 import { ResendEmailSender } from "../src/lib/services/invitation-email-service";
 import { acceptWorkspaceInvitation, generateWorkspaceInvitationToken, hashWorkspaceInvitationToken } from "../src/lib/services/workspace-members-service";
+import { ServiceError } from "../src/lib/services/errors";
 
 describe("workspace invitations", () => {
   it("uses 32 random bytes and stores only a non-reversible token digest", () => {
@@ -47,9 +48,8 @@ describe("workspace invitations", () => {
     );
   });
 
-  it("verifies the invited email only when the invitation was delivered by email", async () => {
+  it("rejects unverified accounts without marking them verified, regardless of email delivery", async () => {
     for (const emailDeliveredAt of [null, new Date()]) {
-      let verifiedUpdates = 0;
       const token = generateWorkspaceInvitationToken();
       const invitation = {
         id: "invitation-1",
@@ -63,9 +63,16 @@ describe("workspace invitations", () => {
         workspace: { id: "workspace-1", slug: "acme-eng", defaultLandingPage: "OVERVIEW" },
       };
       const tx = {
-        workspaceInvitation: { updateMany: async () => ({ count: 1 }) },
-        workspaceMember: { create: async () => ({}) },
-        user: { update: async () => { verifiedUpdates += 1; return {}; } },
+        $queryRaw: async () => [],
+        workspaceInvitation: {
+          findUnique: async () => invitation,
+          update: async () => ({}),
+        },
+        user: { findUnique: async () => ({ id: "member-1", email: "MEMBER@example.test", emailVerified: false }), update: async () => { assert.fail("acceptance must not verify email"); } },
+        workspaceMember: {
+          findUnique: async () => null,
+          upsert: async () => ({}),
+        },
         workspaceAuditLog: { create: async () => ({}) },
       };
       const db = {
@@ -74,8 +81,10 @@ describe("workspace invitations", () => {
         $transaction: async <T>(callback: (transaction: typeof tx) => Promise<T>) => callback(tx),
       } as unknown as typeof PrismaClient;
 
-      await acceptWorkspaceInvitation("member-1", token, db);
-      assert.equal(verifiedUpdates, emailDeliveredAt ? 1 : 0);
+      await assert.rejects(
+        acceptWorkspaceInvitation("member-1", token, db),
+        (error: unknown) => error instanceof ServiceError && error.statusCode === 403,
+      );
     }
   });
 });

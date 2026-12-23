@@ -7,6 +7,7 @@ import { validateWorkspaceExclusionPatterns } from "@/lib/indexing/file-exclusio
 import { ServiceError } from "@/lib/services/errors";
 import { filterReadableRepositoriesForUser, type RepositoryAccessDeps } from "@/lib/services/repository-access-service";
 import { requireSettingsWorkspaceMembership } from "@/lib/services/workspace-settings-service";
+import { lockWorkspaceForMutation } from "@/lib/services/workspace-service";
 import { can, type SettingsRole } from "@/lib/settings/permissions";
 import type { IndexingSettingsData } from "@/lib/settings/indexing-fixture";
 
@@ -142,6 +143,8 @@ export async function updateWorkspaceIndexingSettings(
   const current = await db.workspace.findUnique({ where: { id: workspaceId }, select: { historyRetentionDays: true } });
   if (!current) throw new ServiceError("NOT_FOUND", 404, "Workspace not found.");
   const updated = await db.$transaction(async (tx) => {
+    await lockWorkspaceForMutation(tx, workspaceId);
+    await requireSettingsWorkspaceMembership(actorUserId, workspaceId, tx, "EDIT_SETTINGS");
     const result = await tx.workspace.updateMany({
       where: { id: workspaceId, updatedAt: expectedVersion },
       data: {
@@ -192,25 +195,34 @@ export async function queueWorkspaceReindex(
   const readable = await filterReadableRepositoriesForUser(actorUserId, candidates, accessDeps);
   const candidateIds = readable.repositories.map(({ id }) => id);
   if (!candidateIds.length) return { queuedCount: 0, activeCount: 0, batchId: null };
-  const inProgress = await db.repositoryIndexJob.count({
-    where: { workspaceId, repositoryId: { in: candidateIds }, status: { in: ["PENDING", "PROCESSING"] } },
-  });
-  if (inProgress) return { queuedCount: 0, activeCount: inProgress, batchId: null };
-
   const batchId = randomUUID();
-  const result = await db.repositoryIndexJob.createMany({
-    data: candidateIds.map((repositoryId) => ({ workspaceId, repositoryId, requestedByUserId: actorUserId, batchId, kind: "WORKSPACE_REINDEX" as const })),
-    skipDuplicates: true,
-  });
-  if (result.count) {
-    await db.workspaceAuditLog.create({
-      data: { workspaceId, actorUserId, action: "WORKSPACE_REINDEX_QUEUED", affectedCount: result.count },
+  return db.$transaction(async (tx) => {
+    await lockWorkspaceForMutation(tx, workspaceId);
+    await requireSettingsWorkspaceMembership(actorUserId, workspaceId, tx, "INDEX_REPOSITORIES");
+    const currentRepositories = await tx.repository.findMany({
+      where: { id: { in: candidateIds }, workspaceId },
+      select: { id: true },
     });
-  }
-  const activeCount = await db.repositoryIndexJob.count({
-    where: { workspaceId, repositoryId: { in: candidateIds }, status: { in: ["PENDING", "PROCESSING"] } },
+    const currentIds = currentRepositories.map(({ id }) => id);
+    if (!currentIds.length) return { queuedCount: 0, activeCount: 0, batchId: null };
+    const inProgress = await tx.repositoryIndexJob.count({
+      where: { workspaceId, repositoryId: { in: currentIds }, status: { in: ["PENDING", "PROCESSING"] } },
+    });
+    if (inProgress) return { queuedCount: 0, activeCount: inProgress, batchId: null };
+    const result = await tx.repositoryIndexJob.createMany({
+      data: currentIds.map((repositoryId) => ({ workspaceId, repositoryId, requestedByUserId: actorUserId, batchId, kind: "WORKSPACE_REINDEX" as const })),
+      skipDuplicates: true,
+    });
+    if (result.count) {
+      await tx.workspaceAuditLog.create({
+        data: { workspaceId, actorUserId, action: "WORKSPACE_REINDEX_QUEUED", affectedCount: result.count },
+      });
+    }
+    const activeCount = await tx.repositoryIndexJob.count({
+      where: { workspaceId, repositoryId: { in: currentIds }, status: { in: ["PENDING", "PROCESSING"] } },
+    });
+    return { queuedCount: result.count, activeCount, batchId: result.count ? batchId : null };
   });
-  return { queuedCount: result.count, activeCount, batchId: result.count ? batchId : null };
 }
 
 export async function queueAutomaticIndexJob(
@@ -218,10 +230,23 @@ export async function queueAutomaticIndexJob(
   repositoryId: string,
   db: typeof prisma = prisma,
 ): Promise<boolean> {
-  const result = await db.repositoryIndexJob.createMany({
-    data: [{ workspaceId, repositoryId, requestedByUserId: null, kind: "AUTO_UPDATE" }],
-    skipDuplicates: true,
+  return db.$transaction(async (tx) => {
+    await lockWorkspaceForMutation(tx, workspaceId);
+    const repository = await tx.repository.findUnique({
+      where: { id_workspaceId: { id: repositoryId, workspaceId } },
+      select: { syncUserId: true },
+    });
+    if (!repository?.syncUserId) return false;
+    const membership = await tx.workspaceMember.findUnique({
+      where: { workspaceId_userId: { workspaceId, userId: repository.syncUserId } },
+      select: { id: true },
+    });
+    if (!membership) return false;
+    const result = await tx.repositoryIndexJob.createMany({
+      data: [{ workspaceId, repositoryId, requestedByUserId: null, kind: "AUTO_UPDATE" }],
+      skipDuplicates: true,
+    });
+    return result.count > 0;
   });
-  return result.count > 0;
 }
 

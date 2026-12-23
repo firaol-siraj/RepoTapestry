@@ -1,28 +1,28 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { can, SETTINGS_ACTIONS, type SettingsAction, type SettingsRole } from "../src/lib/settings/permissions";
+import { SETTINGS_ACTIONS, can, type SettingsAction, type SettingsRole } from "../src/lib/settings/permissions";
 
-const expected: Record<SettingsRole, readonly SettingsAction[]> = {
-  OWNER: SETTINGS_ACTIONS,
-  ADMIN: [
-    "VIEW_SETTINGS",
-    "EDIT_SETTINGS",
-    "RECONNECT_OWN_GITHUB",
-    "MANAGE_INVITATIONS",
-    "MANAGE_MEMBER_ROLES",
-    "REMOVE_MEMBERS",
-    "MANAGE_GITHUB_REPOSITORIES",
-    "INDEX_REPOSITORIES",
-    "RUN_AI_INVESTIGATIONS",
-  ],
-  MEMBER: ["VIEW_SETTINGS", "RECONNECT_OWN_GITHUB", "RUN_AI_INVESTIGATIONS"],
+const expected: Record<SettingsAction, readonly SettingsRole[]> = {
+  VIEW_SETTINGS: ["OWNER", "ADMIN", "MEMBER"],
+  EDIT_SETTINGS: ["OWNER", "ADMIN"],
+  RECONNECT_OWN_GITHUB: ["OWNER", "ADMIN", "MEMBER"],
+  DISCONNECT_WORKSPACE_GITHUB: ["OWNER"],
+  MANAGE_INVITATIONS: ["OWNER", "ADMIN"],
+  MANAGE_MEMBER_ROLES: ["OWNER"],
+  REMOVE_MEMBERS: ["OWNER", "ADMIN"],
+  TRANSFER_OWNERSHIP: ["OWNER"],
+  DELETE_WORKSPACE: ["OWNER"],
+  DELETE_SAVED_INVESTIGATIONS: ["OWNER"],
+  MANAGE_GITHUB_REPOSITORIES: ["OWNER", "ADMIN"],
+  INDEX_REPOSITORIES: ["OWNER", "ADMIN"],
+  RUN_AI_INVESTIGATIONS: ["OWNER", "ADMIN", "MEMBER"],
 };
 
-describe("settings permission matrix", () => {
-  for (const role of ["OWNER", "ADMIN", "MEMBER"] as const) {
-    for (const action of SETTINGS_ACTIONS) {
-      it(`${role} ${expected[role].includes(action) ? "can" : "cannot"} ${action}`, () => {
-        assert.equal(can(role, action), expected[role].includes(action));
+describe("workspace settings permission matrix", () => {
+  for (const action of SETTINGS_ACTIONS) {
+    for (const role of ["OWNER", "ADMIN", "MEMBER"] as const) {
+      it(`${role} ${expected[action].includes(role) ? "can" : "cannot"} ${action}`, () => {
+        assert.equal(can(role, action), expected[action].includes(role));
       });
     }
   }

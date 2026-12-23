@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { ServiceError } from "@/lib/services/errors";
 import { listRepositoriesForWorkspace, type RepositorySummary } from "@/lib/services/repository-service";
 import { listWorkspacesForUser } from "@/lib/services/workspace-service";
+import { isRepositoryOutOfDate } from "@/lib/repositories/freshness";
 
 export interface RepositoryOverviewWorkspace {
   readonly id: string;
@@ -62,6 +63,8 @@ export interface RepositoryOverviewItem {
   readonly revisionErrorMessage: string | null;
   readonly snapshotNodeCount: number | null;
   readonly graphAlignment: RepositoryGraphAlignment;
+  readonly isOutOfDate: boolean;
+  readonly remoteHeadCheckedAt: string | null;
   readonly canManage: boolean;
   readonly investigations: readonly RepositoryOverviewInvestigation[];
 }
@@ -107,7 +110,7 @@ export async function getRepositoryOverviewForUser(
   const repositoryIds = summaries.map((repository) => repository.id);
   const revisionIds = summaries.flatMap((repository) => repository.currentRevisionId ? [repository.currentRevisionId] : []);
 
-  const [revisions, snapshots, nodeGroups, investigations] = await Promise.all([
+  const [revisions, snapshots, nodeGroups, investigations, remoteHeads] = await Promise.all([
     revisionIds.length
       ? prisma.repositoryRevision.findMany({
           where: { id: { in: revisionIds } },
@@ -143,6 +146,10 @@ export async function getRepositoryOverviewForUser(
         _count: { select: { citations: true } },
       },
     }),
+    prisma.repository.findMany({
+      where: { id: { in: repositoryIds }, workspaceId: workspace.id },
+      select: { id: true, lastCheckedHeadSha: true, lastHeadCheckAt: true },
+    }),
   ]);
 
   const revisionById = new Map(revisions.map((revision) => [revision.id, revision]));
@@ -159,6 +166,7 @@ export async function getRepositoryOverviewForUser(
     if (rows.length < 4) rows.push(investigation);
     investigationsByRepository.set(investigation.repositoryId, rows);
   }
+  const remoteHeadByRepositoryId = new Map(remoteHeads.map((row) => [row.id, row]));
 
   return {
     workspace: { id: workspace.id, name: workspace.name, slug: workspace.slug, role: workspace.role },
@@ -180,6 +188,7 @@ export async function getRepositoryOverviewForUser(
         snapshot?.nodeCount ?? null,
         repository.graphNodeCount,
       );
+      const remoteHead = remoteHeadByRepositoryId.get(repository.id);
 
       return {
         id: repository.id,
@@ -207,6 +216,8 @@ export async function getRepositoryOverviewForUser(
         revisionErrorMessage: revision?.errorMessage ?? null,
         snapshotNodeCount: snapshot?.nodeCount ?? null,
         graphAlignment,
+        isOutOfDate: isRepositoryOutOfDate(revision?.commitSha, remoteHead?.lastCheckedHeadSha),
+        remoteHeadCheckedAt: remoteHead?.lastHeadCheckAt?.toISOString() ?? null,
         canManage: workspace.role === "OWNER" || workspace.role === "ADMIN",
         investigations: investigationRows.map((investigation) => ({
           id: investigation.id,

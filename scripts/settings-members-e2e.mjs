@@ -4,10 +4,16 @@ import path from "node:path";
 import { chromium } from "playwright";
 import lighthouse from "lighthouse";
 import { launch as launchChrome } from "chrome-launcher";
+import { Pool } from "pg";
 
 const baseUrl = process.env.SETTINGS_MEMBERS_E2E_URL ?? "http://127.0.0.1:3102";
+const databaseUrl = process.env.SETTINGS_MEMBERS_E2E_DATABASE_URL;
+if (!databaseUrl || new URL(databaseUrl).port !== "16544" || new URL(databaseUrl).pathname !== "/repotapestry_fr02_test") {
+  throw new Error("SETTINGS_MEMBERS_E2E_DATABASE_URL must be the approved disposable FR-02 database on port 16544.");
+}
+const db = new Pool({ connectionString: databaseUrl, max: 2 });
 const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-const password = "scratch-password-987654";
+const password = "Scratch-password-987654";
 let passed = 0;
 const browserErrors = [];
 
@@ -27,12 +33,39 @@ async function assertStatus(response, expected, label) {
   return payload;
 }
 
-async function signUp(context, name, email) {
-  const response = await context.request.post(`${baseUrl}/api/auth/sign-up/email`, {
-    data: { name, email, password },
+async function setVerifiedForFixture(email) {
+  const result = await db.query('UPDATE "User" SET "emailVerified" = true, "updatedAt" = NOW() WHERE "email" = $1 RETURNING "id"', [email]);
+  assert.equal(result.rowCount, 1, "verification fixture could not find its user");
+}
+
+async function postAuthFixture(context, url, data) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const response = await context.request.post(url, { data });
+    if (response.status() !== 429 || attempt === 2) return response;
+    const headers = response.headers();
+    const retryAfter = Number.parseInt(headers["retry-after"] ?? headers["x-retry-after"] ?? "35", 10);
+    const waitMs = (Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 65) : 35) * 1000 + 250;
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+}
+
+async function signIn(context, email) {
+  const response = await postAuthFixture(context, `${baseUrl}/api/auth/sign-in/email`, { email, password });
+  await assertStatus(response, 200, `sign in ${email}`);
+}
+
+async function signUp(context, name, email, { verify = true } = {}) {
+  const response = await postAuthFixture(context, `${baseUrl}/api/auth/sign-up/email`, {
+    name,
+    email,
+    password,
   });
   const payload = await assertStatus(response, 200, `sign up ${email}`);
   assert.ok(payload?.user?.id, `Better Auth did not return a user for ${email}`);
+  if (verify) {
+    await setVerifiedForFixture(email);
+    await signIn(context, email);
+  }
   return payload.user;
 }
 
@@ -70,6 +103,7 @@ try {
   await ownerPage.goto(`${baseUrl}/dashboard/settings/members?workspace=${workspace.id}`, { waitUntil: "networkidle" });
   await ownerPage.getByRole("heading", { name: "Members", exact: true }).waitFor();
   assert.match(await ownerPage.title(), /Members Settings/);
+  assert.equal(await ownerPage.getByRole("button", { name: "Leave workspace" }).count(), 0, "owner must not see Leave workspace");
   pass("authenticated Members page renders from live scratch data");
 
   const inviteEmail = `member-${runId}@example.test`;
@@ -99,7 +133,15 @@ try {
   const renewedToken = new URL(inviteUrl).pathname.split("/").at(-1);
   assert.notEqual(renewedToken, initialToken, "resend must rotate the invitation token");
   const inviteeContext = await browser.newContext();
-  await signUp(inviteeContext, "Phase Four Member", inviteEmail);
+  await signUp(inviteeContext, "Phase Four Member", inviteEmail, { verify: false });
+  const preVerificationSession = await json(await inviteeContext.request.get(`${baseUrl}/api/auth/get-session`));
+  assert.equal(preVerificationSession, null, "unverified registration established a session");
+  const unverifiedPage = await inviteeContext.newPage();
+  await unverifiedPage.goto(`${baseUrl}/verify-email?next=${encodeURIComponent(`/invite/${renewedToken}`)}`, { waitUntil: "networkidle" });
+  await unverifiedPage.getByRole("heading", { name: "Verify your email" }).waitFor();
+  assert.ok(new URL(unverifiedPage.url()).searchParams.get("next")?.includes(`/invite/${renewedToken}`));
+  await setVerifiedForFixture(inviteEmail);
+  await signIn(inviteeContext, inviteEmail);
   const staleAccept = await inviteeContext.request.post(`${baseUrl}/api/invitations/accept`, { data: { token: initialToken } });
   await assertStatus(staleAccept, 404, "old token after resend");
   pass("resend rotates the token and invalidates the original link");
@@ -111,14 +153,18 @@ try {
   await inviteePage.waitForURL(/\/dashboard(?:\?|$)/, { timeout: 15_000 });
   const sessionResponse = await inviteeContext.request.get(`${baseUrl}/api/auth/get-session`);
   const session = await json(sessionResponse);
-  assert.equal(session?.user?.emailVerified, false, "copy-link acceptance must not verify email");
+  assert.equal(session?.user?.emailVerified, true, "acceptance should require an already verified account");
   const reusedToken = await inviteeContext.request.post(`${baseUrl}/api/invitations/accept`, { data: { token: renewedToken } });
   await assertStatus(reusedToken, 404, "accepted invitation token reuse");
-  pass("matching signed-in account accepts the invitation; copy-link does not mark email verified");
+  pass("unverified signup is sessionless, verification returns toward the invite, and verified account accepts it");
 
   await inviteePage.goto(`${baseUrl}/dashboard/settings/members?workspace=${workspace.id}`, { waitUntil: "networkidle" });
   await inviteePage.getByText("Only owners and admins can change these settings.").waitFor();
   assert.equal(await inviteePage.getByRole("button", { name: "Invite member" }).count(), 0);
+  assert.equal(await inviteePage.getByRole("button", { name: "Transfer ownership" }).count(), 0);
+  assert.equal(await inviteePage.locator('select[aria-label^="Role for "]').count(), 0);
+  assert.equal(await inviteePage.locator('button[aria-label^="Actions for "]').count(), 0);
+  await inviteePage.getByRole("button", { name: "Leave workspace" }).waitFor();
   assert.equal(await inviteePage.getByText(owner.email).count(), 0, "member UI exposed an owner email");
   pass("member settings view is read-only and hides other members' email addresses");
 
@@ -177,7 +223,7 @@ try {
   const mismatchInvitation = await createInvitation(ownerContext, workspace.id, mismatchEmail);
   const mismatchToken = new URL(mismatchInvitation.inviteLink).pathname.split("/").at(-1);
   const mismatchResponse = await outsiderContext.request.post(`${baseUrl}/api/invitations/accept`, { data: { token: mismatchToken } });
-  const mismatchPayload = await assertStatus(mismatchResponse, 400, "mismatched invitation email");
+  const mismatchPayload = await assertStatus(mismatchResponse, 404, "mismatched invitation email");
   assert.ok(!JSON.stringify(mismatchPayload).includes(mismatchEmail), "email mismatch error leaked the invited email");
   pass("member emails are hidden, member invite is forbidden, and non-member receives 404");
 
@@ -189,6 +235,25 @@ try {
   await ownerPage.getByRole("status").filter({ hasText: "was removed from the workspace" }).waitFor();
   await assertStatus(await inviteeContext.request.get(`${baseUrl}/api/workspaces/${workspace.id}/members`), 404, "removed member access is revoked");
   pass("remove-member dialog removes access and the removed user receives 404");
+
+  const leaverEmail = `leaver-${runId}@example.test`;
+  const leaverInvitation = await createInvitation(ownerContext, workspace.id, leaverEmail);
+  const leaverContext = await browser.newContext();
+  await signUp(leaverContext, "Phase Four Leaver", leaverEmail);
+  const leaverToken = new URL(leaverInvitation.inviteLink).pathname.split("/").at(-1);
+  await assertStatus(await leaverContext.request.post(`${baseUrl}/api/invitations/accept`, { data: { token: leaverToken } }), 200, "accept invitation before leaving");
+  const leaverPage = await leaverContext.newPage();
+  watchPage(leaverPage);
+  await leaverPage.goto(`${baseUrl}/dashboard/settings/members?workspace=${workspace.id}`, { waitUntil: "networkidle" });
+  await leaverPage.getByRole("button", { name: "Leave workspace" }).click();
+  const leaveDialog = leaverPage.getByRole("dialog", { name: "Leave this workspace?" });
+  await leaveDialog.getByRole("button", { name: "Cancel" }).click();
+  assertStatus(await leaverContext.request.get(`${baseUrl}/api/workspaces/${workspace.id}/members`), 200, "cancel leave preserves membership");
+  await leaverPage.getByRole("button", { name: "Leave workspace" }).click();
+  await leaverPage.getByRole("dialog", { name: "Leave this workspace?" }).getByRole("button", { name: "Leave workspace" }).click();
+  await leaverPage.waitForURL(/\/workspaces(?:\?|$)/, { timeout: 15_000 });
+  await assertStatus(await leaverContext.request.get(`${baseUrl}/api/workspaces/${workspace.id}/members`), 404, "leave removes member access");
+  pass("leave dialog can be cancelled or confirmed and removes the member's access");
 
   const successorEmail = `successor-${runId}@example.test`;
   const successorContext = await browser.newContext();
@@ -212,6 +277,16 @@ try {
   assert.equal(afterTransfer.members.find((member) => member.email === successorEmail)?.role, "OWNER");
   const ownerAfterTransfer = await json(await ownerContext.request.get(`${baseUrl}/api/workspaces/${workspace.id}/members`));
   assert.equal(ownerAfterTransfer.members.find((member) => member.email === owner.email)?.role, "ADMIN");
+  await ownerPage.reload({ waitUntil: "networkidle" });
+  assert.equal(await ownerPage.getByRole("button", { name: "Transfer ownership" }).count(), 0, "demoted admin must not see Transfer ownership");
+  await ownerPage.getByRole("button", { name: "Leave workspace" }).waitFor();
+  assert.equal(await ownerPage.getByLabel("Role for Phase Four Successor").count(), 0, "admin must not see owner role select");
+  assert.equal(await ownerPage.getByRole("button", { name: "Actions for Phase Four Successor" }).count(), 0, "admin must not see owner remove action");
+  await ownerPage.getByRole("button", { name: "Invite member" }).click();
+  const adminInviteDialog = ownerPage.getByRole("dialog", { name: "Invite member" });
+  await adminInviteDialog.waitFor();
+  assert.equal(await adminInviteDialog.getByRole("radio", { name: /Admin/ }).count(), 0, "admin must not see Admin invite role");
+  await adminInviteDialog.getByRole("button", { name: "Cancel" }).click();
   pass("typed-slug ownership transfer promotes the successor and demotes the previous owner");
 
   const revokeEmail = `revoked-${runId}@example.test`;
@@ -275,6 +350,8 @@ try {
   await outsiderContext.close();
   await successorContext.close();
   await revokedInvitee.close();
+  await leaverContext.close();
 } finally {
+  await db.end();
   await browser.close();
 }

@@ -49,6 +49,7 @@ function createMockRepositoryDb(initialMembers: MockMember[]) {
   const nextId = (prefix: string) => `${prefix}_${seq++}`;
 
   const client = {
+    $queryRaw: async () => [],
     workspace: {
       findUnique: async () => ({ defaultRepositoryId: null }),
       updateMany: async () => ({ count: 0 }),
@@ -336,7 +337,13 @@ describe("repository-service", () => {
     };
     const listA = await listRepositoriesForWorkspace(MEMBER_A, WS_A, db, allowAccessDeps);
     assert.equal(listA.length, 1);
-    const detailA = await getRepositoryForWorkspace(MEMBER_A, WS_A, repo.id, db);
+    const detailA = await getRepositoryForWorkspace(
+      MEMBER_A,
+      WS_A,
+      repo.id,
+      db,
+      allowAccessDeps,
+    );
     assert.equal(detailA.id, repo.id);
 
     // OWNER_B cannot access WS_A directly
@@ -367,6 +374,125 @@ describe("repository-service", () => {
       () => deleteRepository(OWNER_B, WS_B, repo.id, db),
       (err: unknown) =>
         err instanceof ServiceError && err.code === "NOT_FOUND" && err.statusCode === 404,
+    );
+  });
+
+  it("returns details only after the requesting member's GitHub access is verified", async () => {
+    const { db } = createMockRepositoryDb(baseMembers);
+    const readableRepo = await createRepository(
+      OWNER_A,
+      WS_A,
+      { owner: "acme", name: "readable" },
+      db,
+    );
+    const unreadableRepo = await createRepository(
+      OWNER_A,
+      WS_A,
+      { owner: "acme", name: "private-to-another-member" },
+      db,
+    );
+    const accessDeps = {
+      skipCache: true,
+      getAccessToken: async () => "member-token",
+      githubClient: {
+        listAccessibleRepositories: async () => { throw new Error("unused"); },
+        getRepositoryById: async () => { throw new Error("unused"); },
+        getRepositoryByFullName: async (_token: string, owner: string, name: string) => {
+          if (name === "private-to-another-member") {
+            throw new ServiceError("NOT_FOUND", 404, "Not readable by this GitHub user.");
+          }
+          return {
+            externalId: "github-readable",
+            owner,
+            name,
+            fullName: `${owner}/${name}`,
+            description: null,
+            visibility: "PRIVATE" as const,
+            defaultBranch: "main",
+            url: `https://github.com/${owner}/${name}`,
+          };
+        },
+      },
+    };
+
+    const detail = await getRepositoryForWorkspace(
+      MEMBER_A,
+      WS_A,
+      readableRepo.id,
+      db,
+      accessDeps,
+    );
+    assert.equal(detail.id, readableRepo.id);
+    assert.equal(detail.fullName, "acme/readable");
+
+    const noRepositoryAccessDeps = {
+      ...accessDeps,
+      githubClient: {
+        ...accessDeps.githubClient,
+        getRepositoryByFullName: async () => {
+          throw new ServiceError("NOT_FOUND", 404, "Not readable by this GitHub user.");
+        },
+      },
+    };
+    await assert.rejects(
+      () => getRepositoryForWorkspace(MEMBER_A, WS_A, readableRepo.id, db, noRepositoryAccessDeps),
+      (error: unknown) =>
+        error instanceof ServiceError && error.code === "NOT_FOUND" && error.statusCode === 404,
+    );
+
+    // After opening a readable repository, substituting a different repository
+    // ID still triggers a separate GitHub check for the new row.
+    await assert.rejects(
+      () => getRepositoryForWorkspace(MEMBER_A, WS_A, unreadableRepo.id, db, accessDeps),
+      (error: unknown) =>
+        error instanceof ServiceError && error.code === "NOT_FOUND" && error.statusCode === 404,
+    );
+
+    await assert.rejects(
+      () => getRepositoryForWorkspace(OWNER_B, WS_A, readableRepo.id, db, accessDeps),
+      (error: unknown) =>
+        error instanceof ServiceError && error.code === "FORBIDDEN" && error.statusCode === 403,
+    );
+  });
+
+  it("fails closed when GitHub access is revoked or cannot be checked", async () => {
+    const { db } = createMockRepositoryDb(baseMembers);
+    const repo = await createRepository(
+      OWNER_A,
+      WS_A,
+      { owner: "acme", name: "access-check-failure" },
+      db,
+    );
+    const accessDeps = {
+      skipCache: true,
+      getAccessToken: async () => {
+        throw new ServiceError("UNAUTHORIZED", 401, "GitHub access revoked.");
+      },
+      githubClient: {
+        listAccessibleRepositories: async () => { throw new Error("unused"); },
+        getRepositoryById: async () => { throw new Error("unused"); },
+        getRepositoryByFullName: async () => { throw new Error("unused"); },
+      },
+    };
+
+    await assert.rejects(
+      () => getRepositoryForWorkspace(MEMBER_A, WS_A, repo.id, db, accessDeps),
+      (error: unknown) =>
+        error instanceof ServiceError && error.code === "NOT_FOUND" && error.statusCode === 404,
+    );
+
+    await assert.rejects(
+      () => getRepositoryForWorkspace(MEMBER_A, WS_A, repo.id, db, {
+        skipCache: true,
+        getAccessToken: async () => "member-token",
+        githubClient: {
+          listAccessibleRepositories: async () => { throw new Error("unused"); },
+          getRepositoryById: async () => { throw new Error("unused"); },
+          getRepositoryByFullName: async () => { throw new Error("GitHub is unavailable"); },
+        },
+      }),
+      (error: unknown) =>
+        error instanceof ServiceError && error.code === "NOT_FOUND" && error.statusCode === 404,
     );
   });
 

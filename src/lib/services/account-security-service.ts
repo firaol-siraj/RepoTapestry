@@ -1,4 +1,6 @@
 import "server-only";
+import { getAuthProxyEnv } from "@/lib/env";
+import { resolveAuthClientIp } from "@/lib/auth/client-ip";
 import { prisma } from "@/lib/prisma";
 import type { AuthEventType } from "@/generated/prisma/client";
 
@@ -67,9 +69,7 @@ export function userAgentLabel(userAgent: string | null | undefined): string {
 }
 
 export function requestIpAddress(headers: Headers): string | null {
-  const forwarded = headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  const value = forwarded || headers.get("x-real-ip")?.trim();
-  return value ? value.slice(0, 64) : null;
+  return resolveAuthClientIp(headers, getAuthProxyEnv());
 }
 
 export async function recordAuthEvent(

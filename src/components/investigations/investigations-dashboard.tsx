@@ -487,7 +487,6 @@ export function InvestigationsDashboard({
         workspaceName={workspaceName}
         workspaceId={workspaceId}
         isDemoWorkspace={false}
-        settingsHref="/dashboard#workspace-settings"
         evolutionHref={`/dashboard/evolution?workspace=${encodeURIComponent(workspaceId ?? "")}&repo=${encodeURIComponent(activeRepoFullName)}`}
         onToggleCollapsed={() => setSidebarCollapsed((c) => !c)}
         onCloseMobile={() => setMobileSidebarOpen(false)}
@@ -618,11 +617,10 @@ export function InvestigationsDashboard({
                         {item.question}
                       </p>
                       <div className="mt-1 flex items-center justify-between gap-2 font-rt-mono text-[11px] text-[#5D5C70]">
-                        <span className="truncate">
-                          {item.repo} · {item.commit?.slice(0, 7) ?? "—"}
-                        </span>
-                        <span>{relativeTime(item.updatedAt)}</span>
+                        <span className="truncate">{item.repo} · {item.commit?.slice(0, 7) ?? "—"}</span>
+                        <span className="shrink-0">{relativeTime(item.updatedAt)}</span>
                       </div>
+                      {item.creatorLabel ? <p className="mt-1 text-[11px] leading-4 text-[#5D5C70]">Created by {item.creatorLabel}</p> : null}
                     </Link>
                   ))}
                 </div>

@@ -49,7 +49,7 @@ import { can } from "@/lib/settings/permissions";
 
 type Tab = "members" | "invitations";
 type MemberResponse = { members: SettingsMemberRow[]; nextCursor: string | null; total: number };
-type InvitationResponse = { invitations: SettingsInvitationRow[]; pendingCount: number };
+type InvitationResponse = { invitations: SettingsInvitationRow[]; pendingCount: number; total: number; nextCursor: string | null };
 type PendingRoleChange = { member: SettingsMemberRow; role: MembersDirectoryRole };
 type MenuState = { member: SettingsMemberRow; index: number } | null;
 
@@ -120,6 +120,8 @@ export function SettingsMembersPage({
   const [invitations, setInvitations] = useState(initialData.invitations);
   const [memberTotal, setMemberTotal] = useState(initialData.memberCount);
   const [invitationTotal, setInvitationTotal] = useState(initialData.pendingInvitationCount);
+  const [invitationListTotal, setInvitationListTotal] = useState(initialData.invitations.length);
+  const [invitationNextCursor, setInvitationNextCursor] = useState<string | null>(initialData.invitations.length === 50 ? initialData.invitations.at(-1)?.id ?? null : null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("members");
   const [query, setQuery] = useState("");
@@ -127,7 +129,7 @@ export function SettingsMembersPage({
   const [roleFilter, setRoleFilter] = useState("ALL");
   const [invitationFilter, setInvitationFilter] = useState("ALL");
   const [loading, setLoading] = useState(false);
-  const [modal, setModal] = useState<"invite" | "remove" | "transfer" | null>(null);
+  const [modal, setModal] = useState<"invite" | "remove" | "transfer" | "leave" | null>(null);
   const [targetMember, setTargetMember] = useState<SettingsMemberRow | null>(null);
   const [pendingRoleChange, setPendingRoleChange] = useState<PendingRoleChange | null>(null);
   const [emailDraft, setEmailDraft] = useState("");
@@ -201,7 +203,7 @@ export function SettingsMembersPage({
     if (invitationFilter !== "ALL") params.set("status", invitationFilter);
     fetch(`${basePath}/invitations?${params}`, { cache: "no-store" })
       .then((response) => readResponse<InvitationResponse>(response, "Unable to load workspace invitations."))
-      .then((payload) => { if (!cancelled) { setInvitations(payload.invitations); setInvitationTotal(payload.pendingCount); } })
+      .then((payload) => { if (!cancelled) { setInvitations(payload.invitations); setInvitationTotal(payload.pendingCount); setInvitationListTotal(payload.total); setInvitationNextCursor(payload.nextCursor); } })
       .catch((reason: unknown) => { if (!cancelled) setError(reason instanceof Error ? reason.message : "Unable to load workspace invitations."); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
@@ -216,6 +218,17 @@ export function SettingsMembersPage({
     setMembers((current) => cursor ? [...current, ...payload.members] : payload.members);
     setMemberTotal(payload.total);
     setNextCursor(payload.nextCursor);
+  }
+
+  async function reloadInvitations(cursor?: string | null) {
+    const params = new URLSearchParams();
+    if (invitationFilter !== "ALL") params.set("status", invitationFilter);
+    if (cursor) params.set("cursor", cursor);
+    const payload = await readResponse<InvitationResponse>(await fetch(`${basePath}/invitations?${params}`, { cache: "no-store" }), "Unable to load workspace invitations.");
+    setInvitations((current) => cursor ? [...current, ...payload.invitations] : payload.invitations);
+    setInvitationTotal(payload.pendingCount);
+    setInvitationListTotal(payload.total);
+    setInvitationNextCursor(payload.nextCursor);
   }
 
   function closeModal() {
@@ -354,9 +367,31 @@ export function SettingsMembersPage({
         await reloadMembers();
       }
       setToast(`${targetMember.name} was removed from the workspace.`);
-      closeModal();
+      setModal(null);
+      setTargetMember(null);
+      setError("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Unable to remove member.");
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function leaveWorkspace() {
+    setActionBusy(true);
+    setError("");
+    try {
+      if (isPreview) {
+        setMembers((current) => current.filter((member) => member.userId !== data.viewer.userId));
+      } else {
+        await readResponse<{ removedMemberId: string; left: boolean }>(await fetch(`${basePath}/members/me`, { method: "DELETE" }), "Unable to leave workspace.");
+        router.push("/workspaces");
+        router.refresh();
+      }
+      setModal(null);
+      setError("");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Unable to leave workspace.");
     } finally {
       setActionBusy(false);
     }
@@ -387,6 +422,14 @@ export function SettingsMembersPage({
   }
 
   async function loadOlder() {
+    if (tab === "invitations") {
+      if (!invitationNextCursor) return;
+      setLoading(true);
+      try { await reloadInvitations(invitationNextCursor); }
+      catch (reason) { setError(reason instanceof Error ? reason.message : "Unable to load more invitations."); }
+      finally { setLoading(false); }
+      return;
+    }
     if (!nextCursor) return;
     setLoading(true);
     try { await reloadMembers(nextCursor); }
@@ -518,7 +561,7 @@ export function SettingsMembersPage({
               {loading ? <div role="status" className="py-5 text-center text-[13px] text-settings-muted"><LoaderCircle aria-hidden="true" className="mr-2 inline h-4 w-4 animate-spin" />Loading members…</div> : <SettingsDataTable rows={members} columns={memberColumns} rowKey={(member) => member.id} emptyMessage="No members match your filters." footer={nextCursor ? <div className="flex items-center justify-center gap-2"><span>Showing {members.length} of {memberTotal}</span><button type="button" onClick={() => void loadOlder()} disabled={loading} className="font-medium text-settings-accent hover:underline disabled:opacity-50">Load older</button></div> : undefined} />}
             </div> : <div role="tabpanel" id={`${settingsTabsId}-invitations-panel`} aria-labelledby={`${settingsTabsId}-invitations-tab`} className="flex flex-col gap-3">
               {data.emailConfigured === false ? <SettingsBanner tone="amber">Email is not configured. Share the invite link manually.</SettingsBanner> : null}
-              {loading ? <div role="status" className="py-5 text-center text-[13px] text-settings-muted"><LoaderCircle aria-hidden="true" className="mr-2 inline h-4 w-4 animate-spin" />Loading invitations…</div> : <SettingsDataTable rows={visibleInvitations} columns={invitationColumns} rowKey={(invitation) => invitation.id} emptyMessage="No invitations match this status." />}
+              {loading ? <div role="status" className="py-5 text-center text-[13px] text-settings-muted"><LoaderCircle aria-hidden="true" className="mr-2 inline h-4 w-4 animate-spin" />Loading invitations…</div> : <SettingsDataTable rows={visibleInvitations} columns={invitationColumns} rowKey={(invitation) => invitation.id} emptyMessage="No invitations match this status." footer={invitationNextCursor ? <div className="flex items-center justify-center gap-2"><span>Showing {invitations.length} of {invitationListTotal}</span><button type="button" onClick={() => void loadOlder()} disabled={loading} className="font-medium text-settings-accent hover:underline disabled:opacity-50">Load older</button></div> : undefined} />}
               {role === "MEMBER" ? <p className="text-[12px] leading-4 text-settings-muted">Invitation email addresses are visible only to owners and admins.</p> : null}
             </div>}
           </section>
@@ -531,6 +574,11 @@ export function SettingsMembersPage({
               <div className="grid grid-cols-1 gap-1 py-2 sm:grid-cols-[120px_minmax(0,1fr)] sm:gap-4"><dt className="text-[14px] leading-5 font-medium text-settings-ink">Member</dt><dd className="text-[13px] leading-[18px] text-settings-muted">Explore architecture, search code and run AI investigations across permitted repositories.</dd></div>
             </dl>
           </section>
+
+          {role !== "OWNER" ? <section className="flex flex-col items-start justify-between gap-3 sm:flex-row sm:items-center">
+            <div className="flex flex-col gap-1"><h2 className="font-title text-[16px] leading-6 font-semibold text-settings-ink">Leave workspace</h2><p className="text-[13px] leading-[18px] text-settings-muted">You will lose access to this workspace. Your saved investigations remain in the workspace.</p></div>
+            <button type="button" onClick={() => { setModal("leave"); setError(""); }} className="settings-action inline-flex shrink-0 items-center rounded-md border border-settings-outline bg-settings-surface px-4 py-2 text-[12px] leading-4 font-medium text-settings-danger hover:bg-settings-hover">Leave workspace</button>
+          </section> : null}
 
           {canTransferOwnership ? <section className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
             <div className="flex max-w-[512px] flex-col gap-1"><h2 className="font-title text-[16px] leading-6 font-semibold text-settings-ink">Transfer ownership</h2><p className="text-[13px] leading-[18px] text-settings-muted">Transfer workspace ownership to another active Admin or Member. Your role will change to Admin.</p></div>
@@ -566,6 +614,10 @@ export function SettingsMembersPage({
 
       <SettingsActionModal open={modal === "remove"} title={`Remove ${targetMember?.name ?? "member"}?`} onClose={closeModal} footer={<><button type="button" disabled={actionBusy} onClick={closeModal} className="settings-action rounded-md border border-settings-outline px-4 py-1 text-[12px] leading-4 font-medium text-settings-muted hover:bg-settings-hover">Cancel</button><button type="button" disabled={actionBusy || !targetMember} onClick={() => void removeMember()} className="settings-danger-solid rounded-md border px-4 py-1 text-[12px] leading-4 font-medium text-white disabled:opacity-45">{actionBusy ? "Removing…" : "Remove"}</button></>}>
         <p className="text-[13px] leading-[18px] text-settings-muted">They will lose access to this workspace. Their saved investigations stay in the workspace and are attributed to “Former member.” They can be invited again.</p>{error ? <p role="alert" className="text-[13px] leading-[18px] text-settings-danger">{error}</p> : null}
+      </SettingsActionModal>
+
+      <SettingsActionModal open={modal === "leave"} title="Leave this workspace?" onClose={closeModal} footer={<><button type="button" disabled={actionBusy} onClick={closeModal} className="settings-action rounded-md border border-settings-outline px-4 py-1 text-[12px] leading-4 font-medium text-settings-muted hover:bg-settings-hover">Cancel</button><button type="button" disabled={actionBusy} onClick={() => void leaveWorkspace()} className="settings-danger-solid rounded-md border px-4 py-1 text-[12px] leading-4 font-medium text-white disabled:opacity-45">{actionBusy ? "Leaving…" : "Leave workspace"}</button></>}>
+        <p className="text-[13px] leading-[18px] text-settings-muted">You will lose access to {data.workspace.name}. Your saved investigations remain in the workspace and are attributed to “Former member.”</p>{error ? <p role="alert" className="text-[13px] leading-[18px] text-settings-danger">{error}</p> : null}
       </SettingsActionModal>
 
       <SettingsActionModal open={modal === "transfer"} title="Transfer ownership" onClose={closeModal} footer={<><button type="button" disabled={actionBusy} onClick={closeModal} className="settings-action rounded-md border border-settings-outline px-4 py-1 text-[12px] leading-4 font-medium text-settings-muted hover:bg-settings-hover">Cancel</button><button form="transfer-ownership-form" type="submit" disabled={actionBusy || !transferTarget || confirmSlug !== data.workspace.slug} className="settings-danger-solid rounded-md border px-4 py-1 text-[12px] leading-4 font-medium text-white disabled:opacity-45">{actionBusy ? "Transferring…" : "Transfer ownership"}</button></>}>

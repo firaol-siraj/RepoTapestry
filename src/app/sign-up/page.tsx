@@ -6,6 +6,7 @@ import { authFontClassName, configuredLegalUrl } from "@/app/auth-fonts";
 import { getSafeNextPath } from "@/lib/auth-redirect";
 import { getCurrentSession } from "@/lib/auth-session";
 import { getWorkspaceInvitationEmailByToken } from "@/lib/services/workspace-members-service";
+import { authEmailDeliveryAvailable } from "@/lib/services/invitation-email-service";
 
 export const metadata: Metadata = {
   title: "Create your account · RepoTapestry",
@@ -31,10 +32,11 @@ export default async function SignUpPage({ searchParams }: SignUpPageProps) {
   const githubEnabled = Boolean(process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET);
   const termsUrl = configuredLegalUrl(process.env.TERMS_URL);
   const privacyUrl = configuredLegalUrl(process.env.PRIVACY_URL);
+  const emailDeliveryAvailable = authEmailDeliveryAvailable();
 
   return (
     <AuthShell fontClassName={authFontClassName} layoutClassName="auth-layout-sign-up" footer={<AuthLegalLinks termsUrl={termsUrl} privacyUrl={privacyUrl} />}>
-      <SignUpForm nextPath={nextPath} invitationEmail={invitationEmail} githubEnabled={githubEnabled} providerError={params.error ?? params.authError} />
+      <SignUpForm nextPath={nextPath} invitationEmail={invitationEmail} githubEnabled={githubEnabled} emailDeliveryAvailable={emailDeliveryAvailable} providerError={params.error ?? params.authError} />
     </AuthShell>
   );
 }

@@ -16,6 +16,7 @@ export interface AIDataSettingsData {
     readonly hiddenCount: number;
   };
   readonly workspacePatternsConfigured: boolean;
+  readonly indexingExclusions: { readonly skipBuiltIns: boolean };
   readonly provider: {
     readonly name: string;
     readonly configured: boolean;
@@ -43,7 +44,8 @@ export const AI_DATA_FIXTURE: AIDataSettingsData = {
     visibleNames: ["acme/payroll-service"],
     hiddenCount: 0,
   },
-  workspacePatternsConfigured: false,
+  workspacePatternsConfigured: true,
+  indexingExclusions: { skipBuiltIns: true },
   provider: {
     name: "Anthropic",
     configured: true,

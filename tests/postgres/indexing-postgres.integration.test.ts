@@ -17,7 +17,8 @@ import {
   indexWorkspaceRepository,
   recoverStuckIndexingLock,
 } from "../../src/lib/services/indexing-service";
-import { deleteRepositoriesWithDependencies } from "../../src/lib/services/workspace-service";
+import { processQueuedIndexJobs, recoverStaleIndexJobs } from "../../src/lib/services/indexing-maintenance-service";
+import { deleteRepositoriesWithDependencies, deleteWorkspace } from "../../src/lib/services/workspace-service";
 
 function buildSyntheticSnapshot(
   commitSha: string,
@@ -155,7 +156,6 @@ describe("PostgreSQL 18 indexing integration", () => {
           await deleteRepositoriesWithDependencies(tx, createdRepoIds);
         });
       }
-      await prisma.workspaceMember.deleteMany({ where: { workspaceId } });
       await prisma.workspace.deleteMany({ where: { id: workspaceId } });
       await prisma.user.deleteMany({
         where: { id: { in: [ownerId, adminId, memberId] } },
@@ -292,13 +292,18 @@ describe("PostgreSQL 18 indexing integration", () => {
   it("4. preserves committed snapshot when post-commit acknowledgment fails", async () => {
     const repo = await createTestRepo(`postcommit-${suffix}`);
     const snapshotStore = new LocalFilesystemSnapshotStore(snapDir);
+    let failureInjected = false;
 
     const wrappedPrisma = new Proxy(prisma, {
       get(target, prop, receiver) {
         if (prop === "$transaction") {
           return async (...args: Parameters<typeof prisma.$transaction>) => {
-            await target.$transaction(...args);
-            throw new Error("Simulated post-commit network drop");
+            const result = await target.$transaction(...args);
+            if (!failureInjected && await target.graphSnapshot.findFirst({ where: { repositoryId: repo.id }, select: { id: true } })) {
+              failureInjected = true;
+              throw new Error("Simulated post-commit network drop");
+            }
+            return result;
           };
         }
         return Reflect.get(target, prop, receiver);
@@ -318,6 +323,7 @@ describe("PostgreSQL 18 indexing integration", () => {
             buildSyntheticSnapshot(`post_${suffix}`, 2, 1),
         },
       ),
+      (error: unknown) => error instanceof Error,
     );
 
     const snap = await prisma.graphSnapshot.findFirst({
@@ -468,5 +474,75 @@ describe("PostgreSQL 18 indexing integration", () => {
         .map(({ filePath }) => filePath),
       ["src/keep.ts"],
     );
+  });
+
+  it("8. fails queued jobs when their requester or sync account leaves, and cascades deleted-workspace jobs", async () => {
+    let runIndexCalls = 0;
+    const runIndex = async () => {
+      runIndexCalls += 1;
+      return { status: "INDEXED" } as never;
+    };
+
+    const requesterRepo = await createTestRepo(`requester-removed-${suffix}`);
+    await prisma.repository.update({ where: { id: requesterRepo.id }, data: { syncUserId: ownerId } });
+    const requesterJob = await prisma.repositoryIndexJob.create({
+      data: { workspaceId, repositoryId: requesterRepo.id, requestedByUserId: adminId, kind: "WORKSPACE_REINDEX", createdAt: new Date("2000-01-01T00:00:00.000Z") },
+    });
+    await prisma.workspaceMember.delete({ where: { workspaceId_userId: { workspaceId, userId: adminId } } });
+    const requesterResult = await processQueuedIndexJobs(1, { runIndex, workspaceId });
+    assert.equal(requesterResult.failed, 1);
+    assert.equal((await prisma.repositoryIndexJob.findUniqueOrThrow({ where: { id: requesterJob.id } })).status, "FAILED");
+
+    const staleRequesterRepo = await createTestRepo(`stale-requester-${suffix}`);
+    await prisma.repository.update({ where: { id: staleRequesterRepo.id }, data: { syncUserId: ownerId } });
+    const staleRequesterJob = await prisma.repositoryIndexJob.create({
+      data: { workspaceId, repositoryId: staleRequesterRepo.id, requestedByUserId: adminId, kind: "WORKSPACE_REINDEX", status: "PROCESSING", startedAt: new Date(Date.now() - 31 * 60 * 1000) },
+    });
+    assert.equal((await recoverStaleIndexJobs()).failed, 1);
+    assert.equal((await prisma.repositoryIndexJob.findUniqueOrThrow({ where: { id: staleRequesterJob.id } })).status, "FAILED");
+
+    const syncRepo = await createTestRepo(`sync-removed-${suffix}`);
+    await prisma.repository.update({ where: { id: syncRepo.id }, data: { syncUserId: memberId } });
+    const syncJob = await prisma.repositoryIndexJob.create({
+      data: { workspaceId, repositoryId: syncRepo.id, requestedByUserId: ownerId, kind: "WORKSPACE_REINDEX", createdAt: new Date("2000-01-01T00:00:00.000Z") },
+    });
+    await prisma.workspaceMember.delete({ where: { workspaceId_userId: { workspaceId, userId: memberId } } });
+    const syncResult = await processQueuedIndexJobs(1, { runIndex, workspaceId });
+    assert.equal(syncResult.failed, 1);
+    assert.equal((await prisma.repositoryIndexJob.findUniqueOrThrow({ where: { id: syncJob.id } })).status, "FAILED");
+    assert.equal(runIndexCalls, 0, "the worker must not begin external indexing after either authorization subject leaves");
+
+    const staleSyncJob = await prisma.repositoryIndexJob.create({
+      data: { workspaceId, repositoryId: syncRepo.id, requestedByUserId: ownerId, kind: "WORKSPACE_REINDEX", status: "PROCESSING", startedAt: new Date(Date.now() - 31 * 60 * 1000) },
+    });
+    assert.equal((await recoverStaleIndexJobs()).failed, 1);
+    assert.equal((await prisma.repositoryIndexJob.findUniqueOrThrow({ where: { id: staleSyncJob.id } })).status, "FAILED");
+
+    const deletedWorkspaceId = `pg_deleted_ws_${suffix}`;
+    const deletedWorkspace = await prisma.workspace.create({
+      data: {
+        id: deletedWorkspaceId,
+        name: `Deleted Job Workspace ${suffix}`,
+        slug: `deleted-job-${suffix}`,
+        members: { create: { userId: ownerId, role: "OWNER" } },
+      },
+    });
+    const deletedRepo = await prisma.repository.create({
+      data: { workspaceId: deletedWorkspace.id, provider: "GITHUB", owner: "pg-test", name: `deleted-job-${suffix}`, fullName: `pg-test/deleted-job-${suffix}`, defaultBranch: "main", visibility: "PRIVATE", syncUserId: ownerId },
+    });
+    const deletedJob = await prisma.repositoryIndexJob.create({
+      data: { workspaceId: deletedWorkspace.id, repositoryId: deletedRepo.id, requestedByUserId: ownerId, kind: "WORKSPACE_REINDEX", createdAt: new Date("2000-01-01T00:00:00.000Z") },
+    });
+    const deletedResult = await processQueuedIndexJobs(1, {
+      workspaceId: deletedWorkspace.id,
+      runIndex: async () => {
+        await deleteWorkspace(ownerId, deletedWorkspace.id);
+        return { status: "INDEXED" } as never;
+      },
+    });
+    assert.equal(deletedResult.completed, 0);
+    assert.equal(deletedResult.failed, 0, "a deleted workspace removes its queued job without reporting a fake failed write");
+    assert.equal(await prisma.repositoryIndexJob.findUnique({ where: { id: deletedJob.id } }), null);
+    assert.equal(await prisma.repositoryIndexJob.count({ where: { workspaceId: deletedWorkspace.id } }), 0);
   });
 });

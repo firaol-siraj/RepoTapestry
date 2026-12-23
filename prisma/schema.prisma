@@ -208,6 +208,16 @@ model AuthEvent {
   @@index([createdAt])
 }
 
+// Contains only HMAC keys and counters for shared signup abuse protection.
+model AuthSignupRateLimit {
+  key             String   @id
+  count           Int
+  windowStartedAt DateTime
+  expiresAt       DateTime
+
+  @@index([expiresAt])
+}
+
 model PasswordChangeGuard {
   userId          String    @id
   failedAttempts  Int       @default(0)
@@ -728,7 +738,7 @@ model Investigation {
   workspaceId                String
   repositoryId               String
   revisionId                 String?
-  createdById                String
+  createdById                String?
   parentId                   String?
   title                      String
   scope                      String?
@@ -756,7 +766,7 @@ model Investigation {
   workspace  Workspace               @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   repository Repository              @relation(fields: [repositoryId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
   revision   RepositoryRevision?     @relation(fields: [revisionId, repositoryId], references: [id, repositoryId], onDelete: Restrict)
-  createdBy  User                    @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  createdBy  User?                   @relation(fields: [createdById], references: [id], onDelete: SetNull)
   parent     Investigation?          @relation("InvestigationThread", fields: [parentId], references: [id], onDelete: SetNull)
   followUps  Investigation[]         @relation("InvestigationThread")
   messages   InvestigationMessage[]

@@ -193,6 +193,7 @@ export function WorkspaceDetailClient({
   }
 
   async function handleRemoveMember(member: SerializedMember) {
+    if (!window.confirm(`Remove ${member.user.name ?? member.user.email ?? "this member"} from the workspace?`)) return;
     setError(null);
     setSuccess(null);
     setPendingMemberId(member.id);
@@ -228,6 +229,27 @@ export function WorkspaceDetailClient({
       router.refresh();
     } catch {
       setError("Network error while removing member.");
+    } finally {
+      setPendingMemberId(null);
+    }
+  }
+
+  async function handleLeaveWorkspace() {
+    if (!window.confirm("Leave this workspace? Your saved investigations will remain in the workspace.")) return;
+    setError(null);
+    setSuccess(null);
+    setPendingMemberId("leave");
+    try {
+      const response = await fetch(`/api/workspaces/${workspace.id}/members/me`, { method: "DELETE" });
+      const payload = (await response.json()) as { error?: { message?: string } };
+      if (!response.ok) {
+        setError(payload.error?.message ?? "Failed to leave workspace.");
+        return;
+      }
+      router.push("/workspaces");
+      router.refresh();
+    } catch {
+      setError("Network error while leaving workspace.");
     } finally {
       setPendingMemberId(null);
     }
@@ -548,6 +570,18 @@ export function WorkspaceDetailClient({
             );
           })}
         </ul>
+        {!isOwner ? (
+          <div className="mt-4 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+            <button
+              type="button"
+              disabled={pendingMemberId !== null}
+              onClick={() => void handleLeaveWorkspace()}
+              className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-60 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-red-900 dark:hover:bg-red-950/40 dark:hover:text-red-300"
+            >
+              {pendingMemberId === "leave" ? "Leaving…" : "Leave workspace"}
+            </button>
+          </div>
+        ) : null}
       </section>
 
       {isOwner ? (

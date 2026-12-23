@@ -13,7 +13,9 @@ import {
   processWorkspaceSnapshotCleanupTasks,
   requireSettingsWorkspaceMembership,
   updateWorkspaceGeneralSettings,
+  updateWorkspacePreferences,
 } from "../src/lib/services/workspace-settings-service";
+import { updateWorkspace } from "../src/lib/services/workspace-service";
 import type { GitHubClient } from "../src/lib/integrations/github-client";
 import type { WorkspaceRole } from "../src/generated/prisma/client";
 import type { SnapshotStore } from "../src/lib/indexing/snapshot-store";
@@ -71,9 +73,14 @@ describe("workspace settings authorization and concurrency", () => {
   });
 
   it("returns 409 when the workspace version changed", async () => {
-    const db = {
+    const tx = {
+      $queryRaw: async () => [],
       workspaceMember: { findUnique: async () => ({ role: "OWNER" }) },
       workspace: { updateMany: async () => ({ count: 0 }) },
+    };
+    const db = {
+      workspaceMember: { findUnique: async () => ({ role: "OWNER" }) },
+      $transaction: async (operation: (tx: unknown) => Promise<unknown>) => operation(tx),
     } as never;
     await assert.rejects(
       updateWorkspaceGeneralSettings("user-a", "ws-a", { name: "Updated name", version: VERSION }, db),
@@ -85,6 +92,7 @@ describe("workspace settings authorization and concurrency", () => {
     const db = {
       workspaceMember: { findUnique: async () => ({ role: "OWNER" }) },
       $transaction: async (operation: (tx: unknown) => Promise<unknown>) => operation({
+        $queryRaw: async () => [],
         workspaceMember: { findUnique: async () => ({ role: "OWNER" }) },
         workspace: { findUnique: async () => ({ name: "Acme Engineering" }) },
       }),
@@ -175,5 +183,78 @@ describe("workspace settings authorization and concurrency", () => {
     assert.equal(settings.preferences.defaultRepositoryId, "repo-readable");
     assert.deepEqual(settings.repositories.map((repo) => repo.id), ["repo-readable"]);
     assert.equal(JSON.stringify(settings).includes("repo-hidden"), false);
+  });
+
+  it("locks the workspace, rechecks role, and enforces optimistic version in updateWorkspacePreferences", async () => {
+    const events: string[] = [];
+    const now = new Date(VERSION);
+    const okDb = {
+      workspaceMember: { findUnique: async () => ({ role: "ADMIN" }) },
+      workspace: {
+        findUnique: async () => ({
+          id: "ws-a",
+          name: "Acme",
+          slug: "acme",
+          description: "",
+          defaultLandingPage: "EVOLUTION",
+          defaultRepositoryId: null,
+          createdAt: now,
+          updatedAt: now,
+          members: [{ user: { name: "Admin", email: "admin@example.com" } }],
+        }),
+      },
+      repository: { findMany: async () => [] },
+      $transaction: async (operation: (tx: unknown) => Promise<unknown>) => operation({
+        $queryRaw: async () => { events.push("lock"); return []; },
+        workspaceMember: { findUnique: async () => { events.push("recheck"); return { role: "ADMIN" }; } },
+        workspace: {
+          updateMany: async () => { events.push("update"); return { count: 1 }; },
+        },
+      }),
+    } as never;
+    const updated = await updateWorkspacePreferences("admin-a", "ws-a", { defaultLandingPage: "EVOLUTION", version: VERSION }, okDb, { skipCache: true });
+    assert.equal(updated.preferences.defaultLandingPage, "EVOLUTION");
+    assert.deepEqual(events, ["lock", "recheck", "update"]);
+
+    const memberDb = {
+      workspaceMember: { findUnique: async () => ({ role: "ADMIN" }) },
+      $transaction: async (operation: (tx: unknown) => Promise<unknown>) => operation({
+        $queryRaw: async () => [],
+        workspaceMember: { findUnique: async () => ({ role: "MEMBER" }) },
+      }),
+    } as never;
+    await assert.rejects(
+      updateWorkspacePreferences("member-a", "ws-a", { defaultLandingPage: "EVOLUTION", version: VERSION }, memberDb),
+      (error: unknown) => error instanceof ServiceError && error.statusCode === 403,
+    );
+  });
+
+  it("locks the workspace and rechecks EDIT_SETTINGS role in updateWorkspace", async () => {
+    const events: string[] = [];
+    const now = new Date(VERSION);
+    const db = {
+      $transaction: async (operation: (tx: unknown) => Promise<unknown>) => operation({
+        $queryRaw: async () => { events.push("lock"); return []; },
+        workspaceMember: { findUnique: async () => { events.push("recheck"); return { id: "m-1", workspaceId: "ws-a", userId: "admin-a", role: "ADMIN" }; } },
+        workspace: {
+          update: async () => {
+            events.push("update");
+            return {
+              id: "ws-a",
+              name: "Renamed",
+              slug: "renamed",
+              defaultLandingPage: "OVERVIEW",
+              aiInvestigationsEnabled: true,
+              createdAt: now,
+              updatedAt: now,
+              _count: { members: 2, repositories: 0 },
+            };
+          },
+        },
+      }),
+    } as never;
+    const res = await updateWorkspace("admin-a", "ws-a", { name: "Renamed" }, db);
+    assert.equal(res.name, "Renamed");
+    assert.deepEqual(events, ["lock", "recheck", "update"]);
   });
 });

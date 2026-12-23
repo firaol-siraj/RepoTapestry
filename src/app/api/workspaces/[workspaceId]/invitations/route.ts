@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { requireApiUserId } from "@/lib/auth-session";
 import { toHttpErrorResponse } from "@/lib/services/errors";
 import { createWorkspaceInvitation, listWorkspaceInvitations } from "@/lib/services/workspace-members-service";
-import { invitationStatusSchema } from "@/lib/validation/workspace-members";
+import { invitationStatusSchema, memberDirectoryQuerySchema } from "@/lib/validation/workspace-members";
 
 interface RouteContext { params: Promise<{ workspaceId: string }> }
 
@@ -10,8 +10,10 @@ export async function GET(request: Request, context: RouteContext) {
   try {
     const actorUserId = await requireApiUserId();
     const { workspaceId } = await context.params;
-    const status = invitationStatusSchema.parse(new URL(request.url).searchParams.get("status") ?? "ALL");
-    return NextResponse.json(await listWorkspaceInvitations(actorUserId, workspaceId, status));
+    const params = new URL(request.url).searchParams;
+    const status = invitationStatusSchema.parse(params.get("status") ?? "ALL");
+    const query = memberDirectoryQuerySchema.pick({ cursor: true }).parse({ cursor: params.get("cursor") ?? undefined });
+    return NextResponse.json(await listWorkspaceInvitations(actorUserId, workspaceId, status, query));
   } catch (error) {
     return toHttpErrorResponse(error);
   }

@@ -24,6 +24,11 @@ export interface GitHubRepositoryPage {
   readonly nextPage: number | null;
 }
 
+export interface GitHubAuthenticatedUser {
+  readonly id: string;
+  readonly login: string;
+}
+
 export interface ListGitHubRepositoriesOptions {
   readonly page: number;
   readonly perPage: number;
@@ -291,6 +296,21 @@ export async function getGitHubRepositoryById(
   );
 
   return normalizeGitHubRepository(data);
+}
+
+export async function getAuthenticatedGitHubUser(
+  accessToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<GitHubAuthenticatedUser> {
+  const { data } = await requestGitHubJson("/user", accessToken, fetchImpl);
+  if (!data || typeof data !== "object") {
+    throw new ServiceError("BAD_GATEWAY", 502, "Received an invalid GitHub account payload.");
+  }
+  const record = data as { id?: unknown; login?: unknown };
+  if ((typeof record.id !== "number" && typeof record.id !== "string") || typeof record.login !== "string" || !record.login.trim()) {
+    throw new ServiceError("BAD_GATEWAY", 502, "Received an incomplete GitHub account payload.");
+  }
+  return { id: String(record.id), login: record.login.trim() };
 }
 
 export const defaultGitHubClient: GitHubClient = {

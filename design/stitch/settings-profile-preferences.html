@@ -1,0 +1,963 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Settings — Profile &amp; Preferences — RepoTapestry</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="08fa6651f9663589===../../tailwind.config.js">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'accent-indigo': '#3F46E1',
+        'node-service': '#7D84FF',
+        'node-api': '#38BDF8',
+        'node-data': '#34D399',
+        'node-ui': '#FBBF24',
+        'light-primary': '#2226CA',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#3F46E1',
+        'light-on-primary-container': '#FFFFFF',
+        'light-secondary': '#54589A',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#E0E0FF',
+        'light-on-secondary-container': '#252969',
+        'light-tertiary': '#7D2A00',
+        'light-on-tertiary': '#FFFFFF',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-background': '#FBF8FF',
+        'light-on-background': '#1B1B24',
+        'light-surface': '#FBF8FF',
+        'light-surface-dim': '#DBD8E5',
+        'light-surface-bright': '#FFFFFF',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F5F2FF',
+        'light-surface-container': '#EFECF9',
+        'light-surface-container-high': '#E9E6F3',
+        'light-surface-container-highest': '#E3E1EE',
+        'light-on-surface': '#1B1B24',
+        'light-surface-variant': '#E2E0F4',
+        'light-on-surface-variant': '#454555',
+        'light-outline': '#727183',
+        'light-outline-variant': '#C6C5D8',
+        'light-inverse-surface': '#1B1B24',
+        'light-inverse-on-surface': '#F2EFFC',
+        'dark-primary': '#BFC2FF',
+        'dark-on-primary': '#0400AC',
+        'dark-primary-container': '#3F46E1',
+        'dark-on-primary-container': '#FFFFFF',
+        'dark-secondary': '#BFC2FF',
+        'dark-on-secondary': '#252969',
+        'dark-secondary-container': '#3C4081',
+        'dark-on-secondary-container': '#E0E0FF',
+        'dark-tertiary': '#FFB599',
+        'dark-on-tertiary': '#5A1C00',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-background': '#12131B',
+        'dark-on-background': '#E3E1EE',
+        'dark-surface': '#12131B',
+        'dark-surface-dim': '#0D0D16',
+        'dark-surface-bright': '#383842',
+        'dark-surface-container-lowest': '#0D0D16',
+        'dark-surface-container-low': '#1B1B24',
+        'dark-surface-container': '#1F1F28',
+        'dark-surface-container-high': '#292933',
+        'dark-surface-container-highest': '#34343E',
+        'dark-on-surface': '#E3E1EE',
+        'dark-surface-variant': '#454555',
+        'dark-on-surface-variant': '#C6C5D8',
+        'dark-outline': '#908FA1',
+        'dark-outline-variant': '#454555',
+        'dark-inverse-surface': '#E3E1EE',
+        'dark-inverse-on-surface': '#1B1B24',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '6px',
+        'md': '12px',
+        'lg': '16px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '16px',
+        'lg': '24px',
+        'xl': '32px',
+        '2xl': '48px',
+        '3xl': '64px',
+        'section-y': '80px',
+      },
+      fontFamily: {
+        'display': ['"Overpass"', 'sans-serif'],
+        'headline': ['"Overpass"', 'sans-serif'],
+        'title': ['"Commissioner"', 'sans-serif'],
+        'body': ['"Commissioner"', 'sans-serif'],
+        'label': ['"Commissioner"', 'sans-serif'],
+        'mono': ['"Red Hat Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['56px', { lineHeight: '62px', letterSpacing: '-1.4px', fontWeight: '700' }],
+        'display-lg-mobile': ['32px', { lineHeight: '38px', letterSpacing: '-0.75px', fontWeight: '700' }],
+        'headline-lg': ['36px', { lineHeight: '42px', letterSpacing: '-0.75px', fontWeight: '600' }],
+        'headline-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.5px', fontWeight: '600' }],
+        'headline-sm': ['20px', { lineHeight: '28px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '24px', letterSpacing: '-0.1px', fontWeight: '600' }],
+        'body-lg': ['18px', { lineHeight: '28px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['15px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'label-eyebrow': ['12px', { lineHeight: '16px', letterSpacing: '1.2px', fontWeight: '600' }],
+        'mono-sm': ['12px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'mono-xs': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'panel-reveal': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'panel-reveal': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'panel-reveal': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Commissioner:wght@400;500;600&amp;family=Overpass:wght@600;700&amp;family=Red+Hat+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] { display: none !important; }
+    .set-canvas { background-color: #F7F7FA; color: #14131F; }
+    .set-sidebar { background-color: #F0EFF6; border-color: #E5E3EE; }
+    .set-subnav { background-color: #F7F7FA; border-color: #E5E3EE; }
+    .set-topbar { background-color: #FFFFFF; border-color: #E5E3EE; }
+    .set-surface { background-color: #FFFFFF; border-color: #E5E3EE; }
+    .set-border { border-color: #E5E3EE; }
+    .set-divide > :not([hidden]) ~ :not([hidden]) { border-color: #E5E3EE; }
+    .set-text { color: #14131F; }
+    .set-text-secondary { color: #5D5C70; }
+    .set-accent { color: #2A2FC9; }
+    .set-bg-accent { background-color: #2A2FC9; color: #FFFFFF; }
+    .set-bg-accent:hover { background-color: #2226CA; }
+    .dash-nav-active {
+      background-color: #FFFFFF;
+      border-color: #E5E3EE;
+      color: #14131F;
+      border-radius: 9999px;
+    }
+    .dash-nav-bar { background-color: #2A2FC9; }
+    .set-nav-active {
+      background-color: #FFFFFF;
+      border-color: #E5E3EE;
+      color: #14131F;
+    }
+    .theme-card-active {
+      border-color: #2A2FC9;
+      background-color: #FFFFFF;
+    }
+    .theme-card-idle {
+      border-color: #E5E3EE;
+      background-color: #FFFFFF;
+    }
+    .set-seg-active {
+      background-color: #FFFFFF;
+      color: #14131F;
+      border-color: #E5E3EE;
+    }
+    .set-seg-idle {
+      background-color: transparent;
+      color: #5D5C70;
+      border-color: transparent;
+    }
+    .toggle-track-on { background-color: #2A2FC9; }
+    .toggle-track-off { background-color: #D2D0DF; }
+    .keycap {
+      background-color: #FFFFFF;
+      border-color: #E5E3EE;
+      color: #14131F;
+    }
+  </style>
+</head>
+<body class="set-canvas font-body antialiased selection:bg-light-secondary-container selection:text-light-on-secondary-container">
+
+  <div class="min-h-[1024px] lg:h-[1024px] lg:overflow-hidden flex set-canvas" data-stitch-vh="min-h-[1024px]===min-h-screen|||lg:h-[1024px]===lg:h-screen">
+
+    <!-- Mobile Sidebar Backdrop -->
+    <div id="mobile-sidebar-backdrop" hidden class="fixed inset-0 z-40 bg-light-inverse-surface/30 lg:hidden" aria-hidden="true"></div>
+
+    <!-- A. Persistent Left Application Icon Rail (64px on desktop, 240px drawer on mobile) -->
+    <aside id="app-sidebar" aria-label="Workspace navigation" class="fixed inset-y-0 left-0 z-50 w-60 lg:w-16 set-sidebar border-r flex flex-col justify-between min-h-[1024px] lg:h-[1024px] transition-transform duration-panel-reveal ease-panel-reveal -translate-x-full lg:translate-x-0 lg:static lg:shrink-0" data-stitch-vh="min-h-[1024px]===min-h-screen|||lg:h-[1024px]===lg:h-screen">
+      <div class="flex flex-col gap-md p-md lg:p-sm lg:items-center">
+        <!-- Brand Row + Collapse Control -->
+        <div class="flex items-center justify-between lg:flex-col lg:justify-center gap-sm px-xs py-xs w-full">
+          <a href="#" title="RepoTapestry" class="inline-flex items-center gap-sm set-text rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true" class="shrink-0">
+              <rect x="2" y="2" width="20" height="20" rx="5" fill="#14131F"></rect>
+              <circle cx="8" cy="8" r="2" fill="#7D84FF"></circle>
+              <circle cx="16" cy="8" r="2" fill="#38BDF8"></circle>
+              <circle cx="12" cy="16" r="2" fill="#34D399"></circle>
+              <path d="M9.5 9.2L11.2 14.2M14.5 9.2L12.8 14.2M10 8H14" stroke="#E3E1EE" stroke-width="1.3" stroke-linecap="round"></path>
+            </svg>
+            <span class="sidebar-label lg:hidden font-headline text-title-md set-text whitespace-nowrap" data-design-text-token="title-md">RepoTapestry</span>
+          </a>
+
+          <button id="sidebar-collapse-btn" type="button" aria-label="Toggle sidebar" title="Expand sidebar" class="inline-flex items-center justify-center w-7 h-7 rounded set-text-secondary hover:text-light-on-surface hover:bg-white/70 transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+            <span class="material-symbols-outlined text-body-md" aria-hidden="true">dock_to_right</span>
+          </button>
+        </div>
+
+        <!-- Workspace Switcher -->
+        <button type="button" title="Acme Engineering" aria-label="Workspace: Acme Engineering" class="w-full flex items-center justify-between lg:justify-center gap-sm px-sm lg:px-xs py-sm rounded-md bg-white border set-border text-left hover:border-light-outline transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+          <span class="flex items-center gap-sm min-w-0">
+            <span class="w-5 h-5 rounded-sm bg-light-inverse-surface text-light-inverse-on-surface font-label text-label-md flex items-center justify-center shrink-0" data-design-text-token="label-md">A</span>
+            <span class="sidebar-label lg:hidden flex flex-col min-w-0">
+              <span class="font-label text-label-md set-text truncate" data-design-text-token="label-md">Acme Engineering</span>
+            </span>
+          </span>
+          <span class="sidebar-label lg:hidden material-symbols-outlined text-body-sm set-text-secondary shrink-0" aria-hidden="true">unfold_more</span>
+        </button>
+
+        <!-- Workspace-Level Navigation -->
+        <nav aria-label="Workspace" class="flex flex-col gap-xs w-full">
+          <a href="#overview" title="Overview" aria-label="Overview" class="flex items-center lg:justify-center gap-sm px-sm lg:px-xs py-sm rounded-full set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-lg transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+            <span class="material-symbols-outlined text-body-md shrink-0" aria-hidden="true">space_dashboard</span>
+            <span class="sidebar-label lg:hidden" data-design-text-token="label-lg">Overview</span>
+          </a>
+          <a href="#repositories" title="Repositories" aria-label="Repositories" class="flex items-center lg:justify-center gap-sm px-sm lg:px-xs py-sm rounded-full set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-lg transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+            <span class="material-symbols-outlined text-body-md shrink-0" aria-hidden="true">folder_data</span>
+            <span class="sidebar-label lg:hidden" data-design-text-token="label-lg">Repositories</span>
+          </a>
+          <a href="#code-search" title="Code search" aria-label="Code search" class="flex items-center lg:justify-center gap-sm px-sm lg:px-xs py-sm rounded-full set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-lg transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+            <span class="material-symbols-outlined text-body-md shrink-0" aria-hidden="true">manage_search</span>
+            <span class="sidebar-label lg:hidden" data-design-text-token="label-lg">Code search</span>
+          </a>
+        </nav>
+
+        <div class="border-t set-border w-full"></div>
+
+        <!-- Current Repository Group -->
+        <div class="flex flex-col gap-xs w-full">
+          <span class="sidebar-label lg:hidden px-sm font-label text-label-eyebrow uppercase tracking-widest set-text-secondary" data-design-text-token="label-eyebrow">Current repository</span>
+
+          <button type="button" title="acme/acme-platform" aria-label="Current repository: acme/acme-platform" class="w-full flex items-center justify-between lg:justify-center gap-sm px-sm lg:px-xs py-sm rounded-md bg-white/80 border set-border text-left hover:bg-white transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+            <span class="flex items-center gap-sm min-w-0">
+              <span class="material-symbols-outlined text-body-sm set-accent shrink-0" aria-hidden="true">code_blocks</span>
+              <span class="sidebar-label lg:hidden font-label text-label-md set-text truncate" data-design-text-token="label-md">acme/acme-platform</span>
+            </span>
+            <span class="sidebar-label lg:hidden material-symbols-outlined text-body-sm set-text-secondary shrink-0" aria-hidden="true">expand_more</span>
+          </button>
+
+          <!-- Repository-Specific Navigation -->
+          <nav aria-label="Repository" class="flex flex-col gap-xs w-full">
+            <a href="#architecture" title="Architecture" aria-label="Architecture" class="flex items-center lg:justify-center gap-sm px-sm lg:px-xs py-sm rounded-full set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-lg transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+              <span class="material-symbols-outlined text-body-md shrink-0" aria-hidden="true">hub</span>
+              <span class="sidebar-label lg:hidden" data-design-text-token="label-lg">Architecture</span>
+            </a>
+            <a href="#investigations" title="Investigations" aria-label="Investigations" class="flex items-center lg:justify-center gap-sm px-sm lg:px-xs py-sm rounded-full set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-lg transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+              <span class="material-symbols-outlined text-body-md shrink-0" aria-hidden="true">auto_awesome</span>
+              <span class="sidebar-label lg:hidden" data-design-text-token="label-lg">Investigations</span>
+            </a>
+            <a href="#evolution" title="Repository evolution" aria-label="Repository evolution" class="flex items-center lg:justify-center gap-sm px-sm lg:px-xs py-sm rounded-full set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-lg transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+              <span class="material-symbols-outlined text-body-md shrink-0" aria-hidden="true">difference</span>
+              <span class="sidebar-label lg:hidden" data-design-text-token="label-lg">Repository evolution</span>
+            </a>
+          </nav>
+        </div>
+      </div>
+
+      <!-- Sidebar Bottom (Settings Active) -->
+      <div class="flex flex-col gap-xs p-md lg:p-sm border-t set-border lg:items-center">
+        <a href="#" aria-current="page" title="Settings" aria-label="Settings" class="w-full flex items-center lg:justify-center gap-sm lg:gap-xs px-sm lg:px-xs py-sm border dash-nav-active font-label text-label-lg transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+          <span class="w-1 h-4 rounded-full dash-nav-bar shrink-0" aria-hidden="true"></span>
+          <span class="material-symbols-outlined text-body-md set-accent shrink-0" aria-hidden="true">tune</span>
+          <span class="sidebar-label lg:hidden" data-design-text-token="label-lg">Settings</span>
+        </a>
+
+        <button type="button" title="Maya Lin (@mayalin)" aria-label="Maya Lin account" class="w-full flex items-center justify-between lg:justify-center gap-sm px-sm lg:px-xs py-sm rounded-md hover:bg-white/60 text-left transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+          <span class="flex items-center gap-sm min-w-0">
+            <span class="w-6 h-6 rounded-full bg-light-secondary-container text-light-on-secondary-container font-label text-label-md flex items-center justify-center shrink-0" data-design-text-token="label-md">ML</span>
+            <span class="sidebar-label lg:hidden flex flex-col min-w-0">
+              <span class="font-label text-label-md set-text truncate" data-design-text-token="label-md">Maya Lin</span>
+              <span class="font-body text-body-sm set-text-secondary truncate" data-design-text-token="body-sm">@mayalin</span>
+            </span>
+          </span>
+          <span class="sidebar-label lg:hidden material-symbols-outlined text-body-sm set-text-secondary shrink-0" aria-hidden="true">more_horiz</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Column Wrapper -->
+    <div class="flex-1 min-w-0 flex flex-col lg:h-[1024px] lg:overflow-hidden" data-stitch-vh="lg:h-[1024px]===lg:h-screen">
+
+      <!-- B. Compact Top Navigation Bar -->
+      <header class="sticky top-0 z-30 shrink-0 min-h-[52px] set-topbar border-b px-md lg:px-lg flex items-center justify-between gap-md">
+        <div class="flex items-center gap-sm min-w-0">
+          <button id="mobile-menu-btn" type="button" aria-label="Open navigation" class="lg:hidden inline-flex items-center justify-center w-8 h-8 rounded-md border set-border bg-white set-text hover:bg-light-surface-container-low focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+            <span class="material-symbols-outlined text-body-md" aria-hidden="true">menu</span>
+          </button>
+
+          <nav aria-label="Breadcrumb" class="flex items-center gap-xs min-w-0">
+            <span class="hidden sm:inline font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">acme-eng</span>
+            <span class="hidden sm:inline font-body text-body-sm set-text-secondary" aria-hidden="true">/</span>
+            <span class="hidden md:inline font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">Settings</span>
+            <span class="hidden md:inline font-body text-body-sm set-text-secondary" aria-hidden="true">/</span>
+            <span class="font-label text-label-lg set-text truncate" data-design-text-token="label-lg">Profile &amp; Preferences</span>
+          </nav>
+        </div>
+
+        <div class="flex items-center gap-sm shrink-0">
+          <button id="global-search-trigger" type="button" aria-label="Contextual actions (⌘K)" class="hidden sm:inline-flex items-center gap-xs px-sm py-xs rounded-md bg-white border set-border set-text-secondary hover:border-light-outline hover:text-light-on-surface transition-colors duration-state-change">
+            <kbd class="font-mono text-mono-xs" data-design-text-token="mono-xs">⌘K</kbd>
+          </button>
+        </div>
+      </header>
+
+      <!-- C. Settings Shell: 220px Settings Sidebar + Centered 720px Main Content -->
+      <div class="flex-1 min-h-0 flex flex-col lg:flex-row lg:overflow-hidden">
+
+        <!-- Dedicated Settings Navigation Sidebar (~220px on desktop, compact horizontal nav on mobile/tablet) -->
+        <aside aria-label="Settings sections" class="shrink-0 lg:w-[220px] set-subnav border-b lg:border-b-0 lg:border-r set-border px-md py-sm lg:py-lg lg:px-md overflow-x-auto lg:overflow-y-auto">
+          <div class="flex lg:flex-col gap-md lg:gap-lg min-w-max lg:min-w-0">
+
+            <!-- Group: Workspace -->
+            <div class="flex lg:flex-col gap-xs items-center lg:items-stretch">
+              <span class="hidden lg:block px-sm pb-xs font-label text-label-eyebrow uppercase tracking-widest set-text-secondary" data-design-text-token="label-eyebrow">Workspace</span>
+              <nav aria-label="Workspace settings" class="flex lg:flex-col gap-xs">
+                <a href="#general" class="flex items-center gap-sm px-sm py-xs rounded border border-transparent set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-md transition-colors duration-state-change">
+                  <span class="material-symbols-outlined text-body-sm shrink-0" aria-hidden="true">tune</span>
+                  <span data-design-text-token="label-md">General</span>
+                </a>
+                <a href="#github" class="flex items-center gap-sm px-sm py-xs rounded border border-transparent set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-md transition-colors duration-state-change">
+                  <span class="material-symbols-outlined text-body-sm shrink-0" aria-hidden="true">code</span>
+                  <span data-design-text-token="label-md">GitHub</span>
+                </a>
+                <a href="#members" class="flex items-center gap-sm px-sm py-xs rounded border border-transparent set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-md transition-colors duration-state-change">
+                  <span class="material-symbols-outlined text-body-sm shrink-0" aria-hidden="true">group</span>
+                  <span data-design-text-token="label-md">Members</span>
+                </a>
+                <a href="#indexing" class="flex items-center gap-sm px-sm py-xs rounded border border-transparent set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-md transition-colors duration-state-change">
+                  <span class="material-symbols-outlined text-body-sm shrink-0" aria-hidden="true">database</span>
+                  <span data-design-text-token="label-md">Indexing</span>
+                </a>
+                <a href="#ai-data" class="flex items-center gap-sm px-sm py-xs rounded border border-transparent set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-md transition-colors duration-state-change">
+                  <span class="material-symbols-outlined text-body-sm shrink-0" aria-hidden="true">auto_awesome</span>
+                  <span data-design-text-token="label-md">AI &amp; Data</span>
+                </a>
+              </nav>
+            </div>
+
+            <div class="hidden lg:block border-t set-border"></div>
+
+            <!-- Group: Your Account -->
+            <div class="flex lg:flex-col gap-xs items-center lg:items-stretch">
+              <span class="hidden lg:block px-sm pb-xs font-label text-label-eyebrow uppercase tracking-widest set-text-secondary" data-design-text-token="label-eyebrow">Your Account</span>
+              <nav aria-label="Account settings" class="flex lg:flex-col gap-xs">
+                <a href="#" aria-current="page" class="flex items-center gap-sm px-sm py-xs rounded border set-nav-active font-label text-label-md transition-colors duration-state-change">
+                  <span class="material-symbols-outlined text-body-sm set-accent shrink-0" aria-hidden="true">person</span>
+                  <span data-design-text-token="label-md">Profile &amp; Preferences</span>
+                </a>
+                <a href="#security" class="flex items-center gap-sm px-sm py-xs rounded border border-transparent set-text-secondary hover:text-light-on-surface hover:bg-white/60 font-label text-label-md transition-colors duration-state-change">
+                  <span class="material-symbols-outlined text-body-sm shrink-0" aria-hidden="true">shield</span>
+                  <span data-design-text-token="label-md">Security</span>
+                </a>
+              </nav>
+            </div>
+
+          </div>
+        </aside>
+
+        <!-- Main Scrollable Settings Content Area (max-w 720px, centered) -->
+        <main class="flex-1 min-h-0 overflow-y-auto px-md py-lg lg:px-xl lg:py-xl">
+          <div class="w-full max-w-[720px] mx-auto flex flex-col gap-xl">
+
+            <!-- Page Header -->
+            <header class="flex flex-col gap-xs pb-md border-b set-border">
+              <h1 class="font-headline text-headline-sm set-text" data-design-text-token="headline-sm">Profile &amp; Preferences</h1>
+              <p class="font-body text-body-md set-text-secondary text-pretty" data-design-text-token="body-md">
+                Manage your personal identity and how you work in RepoTapestry.
+              </p>
+            </header>
+
+            <!-- 1. Section: Profile -->
+            <section aria-labelledby="sec-profile-heading" class="flex flex-col gap-md pb-xl border-b set-border">
+              <div class="flex flex-col gap-xs">
+                <h2 id="sec-profile-heading" class="font-title text-title-md set-text" data-design-text-token="title-md">Profile</h2>
+                <p class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">Your personal identity across RepoTapestry.</p>
+              </div>
+
+              <!-- Avatar Row -->
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-md py-sm">
+                <div class="flex items-center gap-md">
+                  <div class="w-12 h-12 rounded-full bg-light-secondary-container text-light-on-secondary-container flex items-center justify-center shrink-0 overflow-hidden border set-border">
+                    <span id="avatar-initials" class="font-headline text-title-md" data-design-text-token="title-md">ML</span>
+                    <img id="avatar-preview-img" hidden alt="Maya Lin profile photo preview" class="w-full h-full object-cover">
+                  </div>
+                  <div class="flex flex-col gap-xs">
+                    <div class="flex items-center gap-sm">
+                      <span class="font-label text-label-lg set-text" data-design-text-token="label-lg">Maya Lin</span>
+                      <span id="avatar-preview-badge" hidden class="font-body text-body-sm set-accent" data-design-text-token="body-sm">Preview</span>
+                    </div>
+                    <span class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">JPG, PNG or WebP. Maximum 5 MB.</span>
+                  </div>
+                </div>
+                <div class="flex items-center gap-sm self-start sm:self-center">
+                  <input id="avatar-file-input" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+                  <button id="remove-photo-btn" type="button" hidden class="min-h-[44px] sm:min-h-0 px-sm py-sm font-label text-label-md set-text-secondary hover:text-light-on-surface transition-colors duration-state-change" data-design-text-token="label-md">
+                    Remove
+                  </button>
+                  <button id="change-photo-btn" type="button" class="min-h-[44px] sm:min-h-0 px-md py-sm rounded border set-border bg-white font-label text-label-md set-text hover:bg-light-surface-container-low transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary" data-design-text-token="label-md">
+                    Change photo
+                  </button>
+                </div>
+              </div>
+
+              <!-- Profile Form Fields -->
+              <form id="profile-form" class="flex flex-col divide-y set-divide border-t set-border">
+                <div class="grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-xs sm:gap-md py-md items-center">
+                  <label for="profile-fullname" class="font-label text-label-lg set-text" data-design-text-token="label-lg">Full name</label>
+                  <input id="profile-fullname" type="text" value="Maya Lin" class="w-full sm:max-w-sm min-h-[44px] sm:min-h-0 px-sm py-sm rounded border set-border bg-white font-body text-body-sm set-text focus:border-light-primary focus:ring-0">
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-xs sm:gap-md py-md items-center">
+                  <label for="profile-displayname" class="font-label text-label-lg set-text" data-design-text-token="label-lg">Display name</label>
+                  <input id="profile-displayname" type="text" value="Maya" class="w-full sm:max-w-sm min-h-[44px] sm:min-h-0 px-sm py-sm rounded border set-border bg-white font-body text-body-sm set-text focus:border-light-primary focus:ring-0">
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-xs sm:gap-md py-md items-center">
+                  <span class="font-label text-label-lg set-text" data-design-text-token="label-lg">Email address</span>
+                  <div class="flex items-center justify-between gap-sm">
+                    <span class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">maya.lin@example.com</span>
+                    <span class="font-label text-label-md set-text-secondary" data-design-text-token="label-md">Read-only</span>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-[200px_1fr] gap-xs sm:gap-md py-md items-center">
+                  <span class="font-label text-label-lg set-text" data-design-text-token="label-lg">GitHub identity</span>
+                  <div class="flex flex-wrap items-center justify-between gap-sm">
+                    <span class="inline-flex items-center gap-xs font-mono text-mono-xs set-text" data-design-text-token="mono-xs">
+                      @mayalin
+                      <span class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">· connected</span>
+                    </span>
+                    <a href="#github" class="font-label text-label-md set-accent hover:underline" data-design-text-token="label-md">GitHub settings</a>
+                  </div>
+                </div>
+
+                <div class="pt-md flex flex-wrap items-center justify-between gap-sm">
+                  <div class="flex items-center gap-sm">
+                    <span id="profile-dirty-indicator" hidden class="inline-flex items-center gap-xs font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">
+                      <span class="w-1.5 h-1.5 rounded-full bg-light-primary" aria-hidden="true"></span>
+                      <span>Unsaved changes</span>
+                    </span>
+                    <span id="profile-saved-indicator" hidden class="inline-flex items-center gap-xs font-body text-body-sm text-emerald-700" data-design-text-token="body-sm">
+                      <span class="material-symbols-outlined text-body-sm" aria-hidden="true">check_circle</span>
+                      <span>Saved</span>
+                    </span>
+                  </div>
+                  <div class="flex items-center gap-sm ml-auto">
+                    <button id="profile-cancel-btn" type="button" class="min-h-[44px] sm:min-h-0 px-md py-sm rounded border set-border bg-white font-label text-label-md set-text hover:bg-light-surface-container-low transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary" data-design-text-token="label-md">
+                      Cancel
+                    </button>
+                    <button type="submit" class="min-h-[44px] sm:min-h-0 px-md py-sm rounded set-bg-accent font-label text-label-md transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary" data-design-text-token="label-md">
+                      Save changes
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </section>
+
+            <!-- 2. Section: Appearance -->
+            <section aria-labelledby="sec-appearance-heading" class="flex flex-col gap-md pb-xl border-b set-border">
+              <div class="flex flex-col gap-xs">
+                <h2 id="sec-appearance-heading" class="font-title text-title-md set-text" data-design-text-token="title-md">Appearance</h2>
+                <p class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">Customize how RepoTapestry looks on your device. Personal preferences apply only to your account.</p>
+              </div>
+
+              <!-- Theme Choices -->
+              <div class="flex flex-col gap-sm">
+                <span class="font-label text-label-lg set-text" data-design-text-token="label-lg">Theme</span>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-md" role="radiogroup" aria-label="Theme">
+                  <!-- Light -->
+                  <button type="button" role="radio" aria-checked="true" data-theme="Light" class="theme-option flex flex-col gap-sm p-sm rounded-md border-2 theme-card-active text-left transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                    <div class="w-full h-14 rounded-sm border border-light-outline-variant/60 bg-light-background flex overflow-hidden" aria-hidden="true">
+                      <div class="w-4 bg-light-surface-container border-r border-light-outline-variant/50"></div>
+                      <div class="flex-1 p-sm flex flex-col gap-xs">
+                        <div class="h-1.5 w-10 rounded-full bg-light-primary"></div>
+                        <div class="h-1.5 w-14 rounded-full bg-light-outline-variant"></div>
+                      </div>
+                    </div>
+                    <div class="flex items-center justify-between w-full">
+                      <span class="font-label text-label-md set-text" data-design-text-token="label-md">Light</span>
+                      <span class="theme-check material-symbols-outlined text-body-sm set-accent" aria-hidden="true">check_circle</span>
+                    </div>
+                  </button>
+
+                  <!-- Dark -->
+                  <button type="button" role="radio" aria-checked="false" data-theme="Dark" class="theme-option flex flex-col gap-sm p-sm rounded-md border theme-card-idle text-left transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                    <div class="w-full h-14 rounded-sm border border-dark-outline-variant bg-dark-background flex overflow-hidden" aria-hidden="true">
+                      <div class="w-4 bg-dark-surface-container border-r border-dark-outline-variant"></div>
+                      <div class="flex-1 p-sm flex flex-col gap-xs">
+                        <div class="h-1.5 w-10 rounded-full bg-dark-primary"></div>
+                        <div class="h-1.5 w-14 rounded-full bg-dark-outline-variant"></div>
+                      </div>
+                    </div>
+                    <div class="flex items-center justify-between w-full">
+                      <span class="font-label text-label-md set-text" data-design-text-token="label-md">Dark</span>
+                      <span class="theme-check hidden material-symbols-outlined text-body-sm set-accent" aria-hidden="true">check_circle</span>
+                    </div>
+                  </button>
+
+                  <!-- System -->
+                  <button type="button" role="radio" aria-checked="false" data-theme="System" class="theme-option flex flex-col gap-sm p-sm rounded-md border theme-card-idle text-left transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                    <div class="w-full h-14 rounded-sm border border-light-outline-variant/60 grid grid-cols-2 overflow-hidden" aria-hidden="true">
+                      <div class="bg-light-background p-sm flex flex-col gap-xs border-r border-light-outline-variant/60">
+                        <div class="h-1.5 w-6 rounded-full bg-light-primary"></div>
+                        <div class="h-1.5 w-8 rounded-full bg-light-outline-variant"></div>
+                      </div>
+                      <div class="bg-dark-background p-sm flex flex-col gap-xs">
+                        <div class="h-1.5 w-6 rounded-full bg-dark-primary"></div>
+                        <div class="h-1.5 w-8 rounded-full bg-dark-outline-variant"></div>
+                      </div>
+                    </div>
+                    <div class="flex items-center justify-between w-full">
+                      <span class="font-label text-label-md set-text" data-design-text-token="label-md">System</span>
+                      <span class="theme-check hidden material-symbols-outlined text-body-sm set-accent" aria-hidden="true">check_circle</span>
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Interface Density -->
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-sm pt-sm border-t set-border">
+                <div class="flex flex-col gap-xs">
+                  <span class="font-label text-label-lg set-text" data-design-text-token="label-lg">Interface density</span>
+                  <span class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">Adjusts spacing across tables, inspectors and lists.</span>
+                </div>
+                <div role="radiogroup" aria-label="Interface density" class="inline-flex items-center p-xs rounded bg-light-surface-container border set-border self-start sm:self-center">
+                  <button type="button" role="radio" aria-checked="true" data-density="Comfortable" class="density-option min-h-[36px] px-md py-xs rounded-sm border set-seg-active font-label text-label-md transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary" data-design-text-token="label-md">
+                    Comfortable
+                  </button>
+                  <button type="button" role="radio" aria-checked="false" data-density="Compact" class="density-option min-h-[36px] px-md py-xs rounded-sm border set-seg-idle font-label text-label-md transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary" data-design-text-token="label-md">
+                    Compact
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <!-- 3. Section: Keyboard Shortcuts -->
+            <section aria-labelledby="sec-shortcuts-heading" class="flex flex-col gap-md pb-xl border-b set-border">
+              <div class="flex flex-col gap-xs">
+                <h2 id="sec-shortcuts-heading" class="font-title text-title-md set-text" data-design-text-token="title-md">Keyboard shortcuts</h2>
+                <p class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">Navigate RepoTapestry efficiently.</p>
+              </div>
+
+              <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-sm min-h-[44px]">
+                <label class="inline-flex items-center gap-sm cursor-pointer">
+                  <input id="single-letter-checkbox" type="checkbox" checked class="rounded-sm border-light-outline-variant text-light-primary focus:ring-light-primary">
+                  <span class="font-label text-label-lg set-text" data-design-text-token="label-lg">Enable single-letter shortcuts</span>
+                </label>
+                <a href="#all-shortcuts" class="font-label text-label-md set-accent hover:underline self-start sm:self-center" data-design-text-token="label-md">View complete shortcut reference</a>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-xl pt-sm border-t set-border">
+                <div class="flex flex-col gap-xs">
+                  <h3 class="font-label text-label-eyebrow uppercase tracking-widest set-text-secondary pb-xs" data-design-text-token="label-eyebrow">Global</h3>
+                  <div class="flex items-center justify-between py-xs">
+                    <span class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">New investigation</span>
+                    <kbd class="px-sm py-xs rounded-sm border keycap font-mono text-mono-xs" data-design-text-token="mono-xs">N</kbd>
+                  </div>
+                  <div class="flex items-center justify-between py-xs">
+                    <span class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">Focus search</span>
+                    <kbd class="px-sm py-xs rounded-sm border keycap font-mono text-mono-xs" data-design-text-token="mono-xs">/</kbd>
+                  </div>
+                  <div class="flex items-center justify-between py-xs">
+                    <span class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">Command palette</span>
+                    <kbd class="px-sm py-xs rounded-sm border keycap font-mono text-mono-xs" data-design-text-token="mono-xs">⌘K</kbd>
+                  </div>
+                </div>
+
+                <div class="flex flex-col gap-xs">
+                  <h3 class="font-label text-label-eyebrow uppercase tracking-widest set-text-secondary pb-xs" data-design-text-token="label-eyebrow">AI Investigations</h3>
+                  <div class="flex items-center justify-between py-xs">
+                    <span class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">Next citation</span>
+                    <kbd class="px-sm py-xs rounded-sm border keycap font-mono text-mono-xs" data-design-text-token="mono-xs">J</kbd>
+                  </div>
+                  <div class="flex items-center justify-between py-xs">
+                    <span class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">Previous citation</span>
+                    <kbd class="px-sm py-xs rounded-sm border keycap font-mono text-mono-xs" data-design-text-token="mono-xs">K</kbd>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 4. Section: Notifications -->
+            <section aria-labelledby="sec-notifications-heading" class="flex flex-col gap-lg">
+              <div class="flex flex-col gap-xs">
+                <h2 id="sec-notifications-heading" class="font-title text-title-md set-text" data-design-text-token="title-md">Notifications</h2>
+                <p class="font-body text-body-sm set-text-secondary" data-design-text-token="body-sm">Choose which updates you want to receive.</p>
+              </div>
+
+              <!-- Group: In-app notifications -->
+              <div class="flex flex-col gap-xs">
+                <h3 class="font-label text-label-eyebrow uppercase tracking-widest set-text-secondary pb-xs" data-design-text-token="label-eyebrow">In-app notifications</h3>
+                <div class="flex flex-col divide-y set-divide border-t border-b set-border">
+                  <div class="min-h-[44px] py-sm flex items-center justify-between gap-md">
+                    <span class="font-body text-body-sm set-text" data-design-text-token="body-sm">Investigation completed</span>
+                    <button type="button" role="switch" aria-checked="true" aria-label="In-app: Investigation completed" class="pref-toggle relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent toggle-track-on transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                      <span class="toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white translate-x-4 transition-transform duration-state-change"></span>
+                    </button>
+                  </div>
+                  <div class="min-h-[44px] py-sm flex items-center justify-between gap-md">
+                    <span class="font-body text-body-sm set-text" data-design-text-token="body-sm">Investigation failed</span>
+                    <button type="button" role="switch" aria-checked="true" aria-label="In-app: Investigation failed" class="pref-toggle relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent toggle-track-on transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                      <span class="toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white translate-x-4 transition-transform duration-state-change"></span>
+                    </button>
+                  </div>
+                  <div class="min-h-[44px] py-sm flex items-center justify-between gap-md">
+                    <span class="font-body text-body-sm set-text" data-design-text-token="body-sm">Repository indexing completed</span>
+                    <button type="button" role="switch" aria-checked="false" aria-label="In-app: Repository indexing completed" class="pref-toggle relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent toggle-track-off transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                      <span class="toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white translate-x-0 transition-transform duration-state-change"></span>
+                    </button>
+                  </div>
+                  <div class="min-h-[44px] py-sm flex items-center justify-between gap-md">
+                    <span class="font-body text-body-sm set-text" data-design-text-token="body-sm">Repository indexing failed</span>
+                    <button type="button" role="switch" aria-checked="true" aria-label="In-app: Repository indexing failed" class="pref-toggle relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent toggle-track-on transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                      <span class="toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white translate-x-4 transition-transform duration-state-change"></span>
+                    </button>
+                  </div>
+                  <div class="min-h-[44px] py-sm flex items-center justify-between gap-md">
+                    <span class="font-body text-body-sm set-text" data-design-text-token="body-sm">Workspace mentions and invitations</span>
+                    <button type="button" role="switch" aria-checked="true" aria-label="In-app: Workspace mentions and invitations" class="pref-toggle relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent toggle-track-on transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                      <span class="toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white translate-x-4 transition-transform duration-state-change"></span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Group: Email notifications -->
+              <div class="flex flex-col gap-xs">
+                <h3 class="font-label text-label-eyebrow uppercase tracking-widest set-text-secondary pb-xs" data-design-text-token="label-eyebrow">Email notifications</h3>
+                <div class="flex flex-col divide-y set-divide border-t border-b set-border">
+                  <div class="min-h-[44px] py-sm flex items-center justify-between gap-md">
+                    <span class="font-body text-body-sm set-text" data-design-text-token="body-sm">Investigation completed</span>
+                    <button type="button" role="switch" aria-checked="false" aria-label="Email: Investigation completed" class="pref-toggle relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent toggle-track-off transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                      <span class="toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white translate-x-0 transition-transform duration-state-change"></span>
+                    </button>
+                  </div>
+                  <div class="min-h-[44px] py-sm flex items-center justify-between gap-md">
+                    <span class="font-body text-body-sm set-text" data-design-text-token="body-sm">Investigation failed</span>
+                    <button type="button" role="switch" aria-checked="true" aria-label="Email: Investigation failed" class="pref-toggle relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent toggle-track-on transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                      <span class="toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white translate-x-4 transition-transform duration-state-change"></span>
+                    </button>
+                  </div>
+                  <div class="min-h-[44px] py-sm flex items-center justify-between gap-md">
+                    <span class="font-body text-body-sm set-text" data-design-text-token="body-sm">Repository indexing failed</span>
+                    <button type="button" role="switch" aria-checked="true" aria-label="Email: Repository indexing failed" class="pref-toggle relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent toggle-track-on transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                      <span class="toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white translate-x-4 transition-transform duration-state-change"></span>
+                    </button>
+                  </div>
+                  <div class="min-h-[44px] py-sm flex items-center justify-between gap-md">
+                    <span class="font-body text-body-sm set-text" data-design-text-token="body-sm">Workspace invitations</span>
+                    <button type="button" role="switch" aria-checked="true" aria-label="Email: Workspace invitations" class="pref-toggle relative inline-flex h-6 w-10 shrink-0 cursor-pointer rounded-full border-2 border-transparent toggle-track-on transition-colors duration-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary">
+                      <span class="toggle-knob pointer-events-none inline-block h-5 w-5 rounded-full bg-white translate-x-4 transition-transform duration-state-change"></span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+          </div>
+        </main>
+
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="settings-toast" hidden role="status" aria-live="polite" class="fixed bottom-lg right-lg z-50 px-md py-sm rounded border set-border bg-light-inverse-surface text-light-inverse-on-surface font-label text-label-md" data-design-text-token="label-md"></div>
+
+  <!-- Global Contextual Actions Modal (⌘K) -->
+  <div id="global-search-modal" hidden role="dialog" aria-modal="true" aria-label="Contextual actions" class="fixed inset-0 z-50 bg-light-inverse-surface/40 flex items-stretch sm:items-start sm:justify-center sm:pt-3xl sm:px-md">
+    <div class="w-full sm:max-w-xl bg-light-surface-container-lowest sm:rounded-lg border border-light-outline-variant flex flex-col overflow-hidden">
+      <div class="flex items-center gap-sm px-md py-md border-b border-light-outline-variant">
+        <span class="material-symbols-outlined text-body-md text-light-on-surface-variant" aria-hidden="true">search</span>
+        <input id="global-search-input" type="text" placeholder="Jump to a setting section..." class="w-full border-0 bg-transparent p-0 font-body text-body-md text-light-on-surface placeholder:text-light-outline focus:ring-0 focus:outline-none">
+        <button id="global-search-close" type="button" aria-label="Close" class="px-xs py-xs rounded bg-light-surface-container text-light-on-surface-variant font-mono text-mono-xs border border-light-outline-variant/60">ESC</button>
+      </div>
+      <div class="p-md flex flex-col gap-sm">
+        <span class="font-label text-label-eyebrow uppercase tracking-widest text-light-on-surface-variant" data-design-text-token="label-eyebrow">Profile &amp; Preferences</span>
+        <a href="#sec-profile-heading" class="modal-jump flex items-center justify-between px-sm py-sm rounded hover:bg-light-surface-container-low text-left">
+          <span class="font-label text-label-md text-light-on-surface" data-design-text-token="label-md">Profile</span>
+          <span class="font-body text-body-sm text-light-on-surface-variant" data-design-text-token="body-sm">Maya Lin</span>
+        </a>
+        <a href="#sec-appearance-heading" class="modal-jump flex items-center justify-between px-sm py-sm rounded hover:bg-light-surface-container-low text-left">
+          <span class="font-label text-label-md text-light-on-surface" data-design-text-token="label-md">Appearance</span>
+          <span class="font-body text-body-sm text-light-on-surface-variant" data-design-text-token="body-sm">Light · Comfortable</span>
+        </a>
+        <a href="#sec-shortcuts-heading" class="modal-jump flex items-center justify-between px-sm py-sm rounded hover:bg-light-surface-container-low text-left">
+          <span class="font-label text-label-md text-light-on-surface" data-design-text-token="label-md">Keyboard shortcuts</span>
+          <span class="font-body text-body-sm text-light-on-surface-variant" data-design-text-token="body-sm">Enabled</span>
+        </a>
+        <a href="#sec-notifications-heading" class="modal-jump flex items-center justify-between px-sm py-sm rounded hover:bg-light-surface-container-low text-left">
+          <span class="font-label text-label-md text-light-on-surface" data-design-text-token="label-md">Notifications</span>
+          <span class="font-body text-body-sm text-light-on-surface-variant" data-design-text-token="body-sm">In-app &amp; Email</span>
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const sidebar = document.getElementById('app-sidebar');
+      const mobileBackdrop = document.getElementById('mobile-sidebar-backdrop');
+      const mobileMenuBtn = document.getElementById('mobile-menu-btn');
+      const collapseBtn = document.getElementById('sidebar-collapse-btn');
+
+      if (mobileMenuBtn) {
+        mobileMenuBtn.addEventListener('click', function () {
+          sidebar.classList.remove('-translate-x-full');
+          mobileBackdrop.hidden = false;
+        });
+      }
+      if (mobileBackdrop) {
+        mobileBackdrop.addEventListener('click', function () {
+          sidebar.classList.add('-translate-x-full');
+          mobileBackdrop.hidden = true;
+        });
+      }
+      if (collapseBtn) {
+        collapseBtn.addEventListener('click', function () {
+          if (window.innerWidth < 1024) {
+            sidebar.classList.add('-translate-x-full');
+            mobileBackdrop.hidden = true;
+            return;
+          }
+          const isExpanded = sidebar.classList.toggle('lg:w-60');
+          sidebar.classList.toggle('lg:w-16', !isExpanded);
+          sidebar.querySelectorAll('.sidebar-label').forEach(function (el) {
+            el.classList.toggle('lg:hidden', !isExpanded);
+          });
+        });
+      }
+
+      // Toast helper
+      const toastEl = document.getElementById('settings-toast');
+      let toastTimer = null;
+      function showToast(msg) {
+        if (!toastEl) return;
+        toastEl.textContent = msg;
+        toastEl.hidden = false;
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { toastEl.hidden = true; }, 2600);
+      }
+
+      // Profile form Save, Cancel, Unsaved Indicator & Avatar Preview
+      const profileForm = document.getElementById('profile-form');
+      const fullnameInput = document.getElementById('profile-fullname');
+      const displaynameInput = document.getElementById('profile-displayname');
+      const cancelBtn = document.getElementById('profile-cancel-btn');
+      const changePhotoBtn = document.getElementById('change-photo-btn');
+      const removePhotoBtn = document.getElementById('remove-photo-btn');
+      const avatarFileInput = document.getElementById('avatar-file-input');
+      const avatarInitials = document.getElementById('avatar-initials');
+      const avatarPreviewImg = document.getElementById('avatar-preview-img');
+      const avatarPreviewBadge = document.getElementById('avatar-preview-badge');
+      const dirtyIndicator = document.getElementById('profile-dirty-indicator');
+      const savedIndicator = document.getElementById('profile-saved-indicator');
+
+      let savedFullname = 'Maya Lin';
+      let savedDisplayname = 'Maya';
+      let savedAvatarSrc = '';
+      let pendingAvatarSrc = '';
+
+      function setAvatarVisual(src, isPreview) {
+        if (src) {
+          avatarPreviewImg.src = src;
+          avatarPreviewImg.hidden = false;
+          avatarInitials.hidden = true;
+          removePhotoBtn.hidden = false;
+          avatarPreviewBadge.hidden = !isPreview;
+        } else {
+          avatarPreviewImg.hidden = true;
+          avatarPreviewImg.removeAttribute('src');
+          avatarInitials.hidden = false;
+          removePhotoBtn.hidden = true;
+          avatarPreviewBadge.hidden = true;
+        }
+      }
+
+      function updateDirtyState() {
+        const isDirty =
+          fullnameInput.value !== savedFullname ||
+          displaynameInput.value !== savedDisplayname ||
+          pendingAvatarSrc !== savedAvatarSrc;
+        if (dirtyIndicator) dirtyIndicator.hidden = !isDirty;
+        if (isDirty && savedIndicator) savedIndicator.hidden = true;
+      }
+
+      if (fullnameInput) fullnameInput.addEventListener('input', updateDirtyState);
+      if (displaynameInput) displaynameInput.addEventListener('input', updateDirtyState);
+
+      if (changePhotoBtn && avatarFileInput) {
+        changePhotoBtn.addEventListener('click', function () {
+          avatarFileInput.click();
+        });
+        avatarFileInput.addEventListener('change', function () {
+          const file = avatarFileInput.files && avatarFileInput.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = function (ev) {
+            pendingAvatarSrc = String(ev.target.result || '');
+            setAvatarVisual(pendingAvatarSrc, true);
+            updateDirtyState();
+          };
+          reader.readAsDataURL(file);
+        });
+      }
+
+      if (removePhotoBtn) {
+        removePhotoBtn.addEventListener('click', function () {
+          pendingAvatarSrc = '';
+          if (avatarFileInput) avatarFileInput.value = '';
+          setAvatarVisual('', false);
+          updateDirtyState();
+        });
+      }
+
+      if (profileForm) {
+        profileForm.addEventListener('submit', function (e) {
+          e.preventDefault();
+          savedFullname = fullnameInput.value.trim() || savedFullname;
+          savedDisplayname = displaynameInput.value.trim() || savedDisplayname;
+          savedAvatarSrc = pendingAvatarSrc;
+          setAvatarVisual(savedAvatarSrc, false);
+          if (dirtyIndicator) dirtyIndicator.hidden = true;
+          if (savedIndicator) savedIndicator.hidden = false;
+          showToast('Profile updated');
+        });
+      }
+      if (cancelBtn) {
+        cancelBtn.addEventListener('click', function () {
+          fullnameInput.value = savedFullname;
+          displaynameInput.value = savedDisplayname;
+          pendingAvatarSrc = savedAvatarSrc;
+          if (avatarFileInput) avatarFileInput.value = '';
+          setAvatarVisual(savedAvatarSrc, false);
+          if (dirtyIndicator) dirtyIndicator.hidden = true;
+          if (savedIndicator) savedIndicator.hidden = true;
+          showToast('Changes discarded');
+        });
+      }
+
+      // Theme selector
+      const themeOptions = document.querySelectorAll('.theme-option');
+      themeOptions.forEach(function (opt) {
+        opt.addEventListener('click', function () {
+          themeOptions.forEach(function (other) {
+            const active = other === opt;
+            other.setAttribute('aria-checked', String(active));
+            other.classList.toggle('border-2', active);
+            other.classList.toggle('border', !active);
+            other.classList.toggle('theme-card-active', active);
+            other.classList.toggle('theme-card-idle', !active);
+            const icon = other.querySelector('.theme-check');
+            if (icon) icon.classList.toggle('hidden', !active);
+          });
+          showToast('Theme set to ' + opt.getAttribute('data-theme'));
+        });
+      });
+
+      // Density segmented control
+      const densityOptions = document.querySelectorAll('.density-option');
+      densityOptions.forEach(function (opt) {
+        opt.addEventListener('click', function () {
+          densityOptions.forEach(function (other) {
+            const active = other === opt;
+            other.setAttribute('aria-checked', String(active));
+            other.classList.toggle('set-seg-active', active);
+            other.classList.toggle('set-seg-idle', !active);
+          });
+          showToast('Interface density set to ' + opt.getAttribute('data-density'));
+        });
+      });
+
+      // Single-letter shortcuts checkbox
+      const shortcutCheckbox = document.getElementById('single-letter-checkbox');
+      if (shortcutCheckbox) {
+        shortcutCheckbox.addEventListener('change', function () {
+          showToast(shortcutCheckbox.checked ? 'Single-letter shortcuts enabled' : 'Single-letter shortcuts disabled');
+        });
+      }
+
+      // Notification toggles
+      document.querySelectorAll('.pref-toggle').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const isChecked = btn.getAttribute('aria-checked') === 'true';
+          const next = !isChecked;
+          btn.setAttribute('aria-checked', String(next));
+          btn.classList.toggle('toggle-track-on', next);
+          btn.classList.toggle('toggle-track-off', !next);
+          const knob = btn.querySelector('.toggle-knob');
+          if (knob) {
+            knob.classList.toggle('translate-x-4', next);
+            knob.classList.toggle('translate-x-0', !next);
+          }
+          showToast('Preference saved');
+        });
+      });
+
+      // Contextual actions modal (⌘K)
+      const searchTrigger = document.getElementById('global-search-trigger');
+      const searchModal = document.getElementById('global-search-modal');
+      const searchInputModal = document.getElementById('global-search-input');
+      const searchClose = document.getElementById('global-search-close');
+
+      function openSearch() {
+        if (!searchModal) return;
+        searchModal.hidden = false;
+        if (searchInputModal) searchInputModal.focus();
+      }
+      function closeSearch() {
+        if (!searchModal) return;
+        searchModal.hidden = true;
+      }
+      if (searchTrigger) searchTrigger.addEventListener('click', openSearch);
+      if (searchClose) searchClose.addEventListener('click', closeSearch);
+      if (searchModal) {
+        searchModal.addEventListener('click', function (e) {
+          if (e.target === searchModal || e.target.closest('.modal-jump')) closeSearch();
+        });
+      }
+      document.addEventListener('keydown', function (e) {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          if (searchModal && searchModal.hidden) openSearch();
+          else closeSearch();
+        } else if (e.key === 'Escape' && searchModal && !searchModal.hidden) {
+          closeSearch();
+        }
+      });
+    })();
+  </script>
+
+
+</body></html>
