@@ -1,7 +1,11 @@
 {
   "compilerOptions": {
     "target": "ES2017",
-    "lib": ["dom", "dom.iterable", "esnext"],
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
     "allowJs": true,
     "skipLibCheck": true,
     "strict": true,
@@ -19,7 +23,9 @@
       }
     ],
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": [
+        "./src/*"
+      ]
     }
   },
   "include": [
@@ -28,7 +34,37 @@
     "**/*.tsx",
     ".next/types/**/*.ts",
     ".next/dev/types/**/*.ts",
-    "**/*.mts"
+    "**/*.mts",
+    ".next-workspaces-e2e-85616/types/**/*.ts",
+    ".next-workspaces-e2e-85616/dev/types/**/*.ts",
+    ".next-workspaces-e2e-89707/types/**/*.ts",
+    ".next-workspaces-e2e-89707/dev/types/**/*.ts",
+    ".next-workspaces-e2e-90587/types/**/*.ts",
+    ".next-workspaces-e2e-90587/dev/types/**/*.ts",
+    ".next-workspaces-e2e-93098/types/**/*.ts",
+    ".next-workspaces-e2e-93098/dev/types/**/*.ts",
+    ".next-workspaces-e2e-94346/types/**/*.ts",
+    ".next-workspaces-e2e-94346/dev/types/**/*.ts",
+    ".next-workspaces-e2e-97422/types/**/*.ts",
+    ".next-workspaces-e2e-97422/dev/types/**/*.ts",
+    ".next-workspaces-e2e-100094/types/**/*.ts",
+    ".next-workspaces-e2e-100094/dev/types/**/*.ts",
+    ".next-workspaces-e2e-229063/types/**/*.ts",
+    ".next-workspaces-e2e-229063/dev/types/**/*.ts",
+    ".next-fr02-members-e2e-234318/types/**/*.ts",
+    ".next-fr02-members-e2e-234318/dev/types/**/*.ts",
+    ".next-workspaces-e2e-290786/types/**/*.ts",
+    ".next-workspaces-e2e-290786/dev/types/**/*.ts",
+    ".next-workspaces-e2e-24331/types/**/*.ts",
+    ".next-workspaces-e2e-24331/dev/types/**/*.ts",
+    ".next-workspaces-e2e-45335/types/**/*.ts",
+    ".next-workspaces-e2e-45335/dev/types/**/*.ts",
+    ".next-workspaces-e2e-63262/types/**/*.ts",
+    ".next-workspaces-e2e-63262/dev/types/**/*.ts",
+    ".next-workspaces-e2e-77324/types/**/*.ts",
+    ".next-workspaces-e2e-77324/dev/types/**/*.ts"
   ],
-  "exclude": ["node_modules"]
+  "exclude": [
+    "node_modules"
+  ]
 }

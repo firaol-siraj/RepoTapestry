@@ -15,7 +15,20 @@
 
 # next.js
 /.next/
+.next-*/
 /out/
+
+# artifacts & logs
+artifacts/
+*.log
+
+# agent tooling & scratch prompts
+.agents/
+.claude/
+.windsurf/
+.cursorignore
+skills-lock.json
+codex-settings-pages-prompt.md
 
 # production
 /build
@@ -32,10 +45,12 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
-
+.env.local
 # vercel
 .vercel
 
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+/src/generated/prisma

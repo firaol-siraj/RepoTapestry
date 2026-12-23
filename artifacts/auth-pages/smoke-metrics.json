@@ -1,0 +1,113 @@
+{
+  "metrics": [
+    {
+      "page": "sign-in",
+      "viewport": "1920x938",
+      "scrollWidth": 1920,
+      "innerWidth": 1920,
+      "scrollHeight": 938,
+      "innerHeight": 938,
+      "rightVisible": true
+    },
+    {
+      "page": "sign-up",
+      "viewport": "1920x938",
+      "scrollWidth": 1920,
+      "innerWidth": 1920,
+      "scrollHeight": 938,
+      "innerHeight": 938,
+      "rightVisible": true
+    },
+    {
+      "page": "sign-in",
+      "viewport": "1440x900",
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "scrollHeight": 900,
+      "innerHeight": 900,
+      "rightVisible": true
+    },
+    {
+      "page": "sign-up",
+      "viewport": "1440x900",
+      "scrollWidth": 1440,
+      "innerWidth": 1440,
+      "scrollHeight": 900,
+      "innerHeight": 900,
+      "rightVisible": true
+    },
+    {
+      "page": "sign-in",
+      "viewport": "1280x720",
+      "scrollWidth": 1280,
+      "innerWidth": 1280,
+      "scrollHeight": 720,
+      "innerHeight": 720,
+      "rightVisible": true
+    },
+    {
+      "page": "sign-up",
+      "viewport": "1280x720",
+      "scrollWidth": 1280,
+      "innerWidth": 1280,
+      "scrollHeight": 720,
+      "innerHeight": 720,
+      "rightVisible": true
+    },
+    {
+      "page": "sign-in",
+      "viewport": "1024x768",
+      "scrollWidth": 1024,
+      "innerWidth": 1024,
+      "scrollHeight": 768,
+      "innerHeight": 768,
+      "rightVisible": true
+    },
+    {
+      "page": "sign-up",
+      "viewport": "1024x768",
+      "scrollWidth": 1024,
+      "innerWidth": 1024,
+      "scrollHeight": 768,
+      "innerHeight": 768,
+      "rightVisible": true
+    },
+    {
+      "page": "sign-in",
+      "viewport": "768x1024",
+      "scrollWidth": 768,
+      "innerWidth": 768,
+      "scrollHeight": 1024,
+      "innerHeight": 1024,
+      "rightVisible": false
+    },
+    {
+      "page": "sign-up",
+      "viewport": "768x1024",
+      "scrollWidth": 768,
+      "innerWidth": 768,
+      "scrollHeight": 1024,
+      "innerHeight": 1024,
+      "rightVisible": false
+    },
+    {
+      "page": "sign-in",
+      "viewport": "390x844",
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "scrollHeight": 844,
+      "innerHeight": 844,
+      "rightVisible": false
+    },
+    {
+      "page": "sign-up",
+      "viewport": "390x844",
+      "scrollWidth": 390,
+      "innerWidth": 390,
+      "scrollHeight": 844,
+      "innerHeight": 844,
+      "rightVisible": false
+    }
+  ],
+  "errors": []
+}

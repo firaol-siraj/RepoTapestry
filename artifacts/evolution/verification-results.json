@@ -1,0 +1,94 @@
+{
+  "summary": {
+    "smoke": {
+      "passed": 8,
+      "failed": 0
+    },
+    "e2e": {
+      "passed": 11,
+      "failed": 0
+    }
+  },
+  "results": {
+    "smoke": [
+      {
+        "name": "dashboard",
+        "ok": true
+      },
+      {
+        "name": "repositories",
+        "ok": true
+      },
+      {
+        "name": "code-search",
+        "ok": true
+      },
+      {
+        "name": "architecture",
+        "ok": true
+      },
+      {
+        "name": "architecture-compare",
+        "ok": true
+      },
+      {
+        "name": "investigations",
+        "ok": true
+      },
+      {
+        "name": "evolution",
+        "ok": true
+      },
+      {
+        "name": "evolution-preview",
+        "ok": true
+      }
+    ],
+    "e2e": [
+      {
+        "name": "timeline selection writes commit to URL",
+        "ok": true
+      },
+      {
+        "name": "time-range and module filters update URL state",
+        "ok": true
+      },
+      {
+        "name": "Load older appends the next page",
+        "ok": true
+      },
+      {
+        "name": "all three investigation impact statuses are shown precisely",
+        "ok": true
+      },
+      {
+        "name": "Compare revisions picker opens and creates architecture deep link",
+        "ok": true
+      },
+      {
+        "name": "Investigate this change opens a stub-provider investigation",
+        "ok": true
+      },
+      {
+        "name": "direct commit deep link restores selected commit",
+        "ok": true
+      },
+      {
+        "name": "commit message and author are rendered as text, not executable markup",
+        "ok": true
+      },
+      {
+        "name": "user B cannot read A's Evolution or Architecture data",
+        "ok": true
+      },
+      {
+        "name": "authorized Evolution detail and diff endpoints return data",
+        "ok": true
+      },
+      {
+        "name": "commit patches and generated summaries are not stored",
+        "ok": true
+      }
+    ]
+  }
+}

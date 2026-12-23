@@ -1,0 +1,879 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ============================================================================
+// Enums
+// ============================================================================
+
+enum WorkspaceRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum WorkspaceInvitationStatus {
+  PENDING
+  EXPIRED
+  REVOKED
+  ACCEPTED
+}
+
+enum WorkspaceLandingPage {
+  OVERVIEW
+  REPOSITORIES
+  CODE_SEARCH
+  ARCHITECTURE
+  EVOLUTION
+  INVESTIGATIONS
+}
+
+enum RepositoryProvider {
+  GITHUB
+}
+
+enum RepositoryVisibility {
+  PUBLIC
+  PRIVATE
+  INTERNAL
+}
+
+enum IndexingStatus {
+  PENDING
+  INDEXING
+  READY
+  FAILED
+}
+
+enum RepositoryIndexJobKind {
+  MANUAL
+  WORKSPACE_REINDEX
+  AUTO_UPDATE
+}
+
+enum RepositoryIndexJobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum GraphNodeKind {
+  FILE
+  MODULE
+  NAMESPACE
+  CLASS
+  INTERFACE
+  STRUCT
+  ENUM
+  FUNCTION
+  METHOD
+  VARIABLE
+  CONSTANT
+  TYPE_ALIAS
+  PROPERTY
+}
+
+enum GraphEdgeType {
+  IMPORTS
+  CALLS
+  EXTENDS
+  IMPLEMENTS
+  DEPENDS_ON
+  CONTAINS
+  REFERENCES
+}
+
+enum GraphEntityType {
+  NODE
+  EDGE
+}
+
+enum GraphChangeType {
+  ADDED
+  MODIFIED
+  DELETED
+}
+
+enum InvestigationStatus {
+  OPEN
+  PROCESSING
+  QUEUED
+  RETRIEVING
+  REASONING
+  VERIFYING
+  ANSWERED
+  FAILED
+  CANCELLED
+}
+
+enum InvestigationMessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+enum EvolutionFileStatus {
+  ADDED
+  MODIFIED
+  DELETED
+}
+
+enum EvolutionSymbolChangeType {
+  ADDED
+  MODIFIED
+  DELETED
+}
+
+enum EvolutionDependencyChangeType {
+  ADDED
+  REMOVED
+  UPDATED
+}
+
+enum EvolutionDataStatus {
+  CHECKED
+  UNAVAILABLE
+}
+
+enum AuthEventType {
+  ACCOUNT_CREATED
+  SIGNED_IN_EMAIL
+  SIGNED_IN_GITHUB
+  PASSWORD_CHANGED
+  SESSION_REVOKED
+  OTHER_SESSIONS_REVOKED
+}
+
+// ============================================================================
+// 1. Identity and Workspaces
+// ============================================================================
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  emailVerified Boolean  @default(false)
+  name          String?
+  avatarUrl     String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  memberships          WorkspaceMember[]
+  investigations       Investigation[]
+  sessions             Session[]
+  accounts             Account[]
+  syncRepositories     Repository[]          @relation("RepositorySyncUser")
+  indexingJobs         RepositoryIndexJob[]  @relation("IndexingJobRequester")
+  workspaceInvitations WorkspaceInvitation[] @relation("WorkspaceInvitationInviter")
+  authEvents           AuthEvent[]
+  passwordChangeGuard  PasswordChangeGuard?
+}
+
+model Session {
+  id           String    @id @default(cuid())
+  expiresAt    DateTime
+  token        String    @unique
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  ipAddress    String?
+  userAgent    String?
+  lastActiveAt DateTime?
+  userId       String
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([lastActiveAt])
+}
+
+model AuthEvent {
+  id        String        @id @default(cuid())
+  userId    String
+  type      AuthEventType
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime      @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([createdAt])
+}
+
+// Contains only HMAC keys and counters for shared signup abuse protection.
+model AuthSignupRateLimit {
+  key             String   @id
+  count           Int
+  windowStartedAt DateTime
+  expiresAt       DateTime
+
+  @@index([expiresAt])
+}
+
+model PasswordChangeGuard {
+  userId          String    @id
+  failedAttempts  Int       @default(0)
+  windowStartedAt DateTime  @default(now())
+  lockedUntil     DateTime?
+  updatedAt       DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Account {
+  id                    String    @id @default(cuid())
+  accountId             String
+  providerId            String
+  userId                String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, accountId])
+  @@index([userId])
+}
+
+model Verification {
+  id         String   @id @default(cuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+}
+
+model Workspace {
+  id                      String               @id @default(cuid())
+  name                    String
+  slug                    String               @unique
+  description             String               @default("")
+  defaultLandingPage      WorkspaceLandingPage @default(OVERVIEW)
+  defaultRepositoryId     String?
+  aiInvestigationsEnabled Boolean              @default(true)
+  autoIndexOnNewCommit    Boolean              @default(true)
+  skipBuiltIns            Boolean              @default(true)
+  exclusionPatterns       String               @default("")
+  historyRetentionDays    Int                  @default(90)
+  createdAt               DateTime             @default(now())
+  updatedAt               DateTime             @updatedAt
+
+  members           WorkspaceMember[]
+  repositories      Repository[]                @relation("WorkspaceRepositories")
+  defaultRepository Repository?                 @relation("WorkspaceDefaultRepository", fields: [defaultRepositoryId, id], references: [id, workspaceId], onDelete: Restrict)
+  investigations    Investigation[]
+  auditLog          WorkspaceAuditLog[]
+  indexingJobs      RepositoryIndexJob[]
+  githubDisconnects WorkspaceGitHubDisconnect[]
+  invitations       WorkspaceInvitation[]
+  invitationActions WorkspaceInvitationAction[]
+
+  @@unique([defaultRepositoryId, id])
+}
+
+model WorkspaceAuditLog {
+  id            String   @id @default(cuid())
+  workspaceId   String
+  actorUserId   String
+  action        String
+  affectedCount Int?
+  createdAt     DateTime @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
+}
+
+// Ownership invariant: every Workspace must have at least one OWNER.
+// Enforced transactionally in application code on workspace creation,
+// ownership transfer, role demotion, and member removal.
+model WorkspaceMember {
+  id           String        @id @default(cuid())
+  workspaceId  String
+  userId       String
+  role         WorkspaceRole @default(MEMBER)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  lastActiveAt DateTime?
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+  @@index([userId])
+  @@index([workspaceId, role])
+}
+
+model WorkspaceInvitation {
+  id               String                    @id @default(cuid())
+  workspaceId      String
+  emailNormalized  String
+  role             WorkspaceRole             @default(MEMBER)
+  tokenHash        String                    @unique
+  status           WorkspaceInvitationStatus @default(PENDING)
+  expiresAt        DateTime
+  invitedById      String?
+  createdAt        DateTime                  @default(now())
+  acceptedAt       DateTime?
+  revokedAt        DateTime?
+  emailDeliveredAt DateTime?
+
+  workspace Workspace                   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  invitedBy User?                       @relation("WorkspaceInvitationInviter", fields: [invitedById], references: [id], onDelete: SetNull)
+  actions   WorkspaceInvitationAction[]
+
+  @@index([workspaceId, status, createdAt])
+  @@index([emailNormalized, createdAt])
+  @@index([expiresAt, status])
+}
+
+// This stores only an email hash and timestamps for rate limiting. It never stores
+// invitation URLs, tokens, or email content.
+model WorkspaceInvitationAction {
+  id           String   @id @default(cuid())
+  workspaceId  String
+  invitationId String
+  emailHash    String
+  createdAt    DateTime @default(now())
+
+  workspace  Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  invitation WorkspaceInvitation @relation(fields: [invitationId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
+  @@index([emailHash, createdAt])
+}
+
+// ============================================================================
+// 2. Repository Management
+// ============================================================================
+
+model Repository {
+  id                        String               @id @default(cuid())
+  workspaceId               String
+  aiExcluded                Boolean              @default(false)
+  trackedBranchOverride     String?
+  autoIndexOverride         Boolean?
+  exclusionPatternsOverride String?
+  syncUserId                String?
+  headEtag                  String?
+  lastCheckedHeadSha        String?
+  lastHeadCheckAt           DateTime?
+  provider                  RepositoryProvider   @default(GITHUB)
+  externalId                String?
+  owner                     String
+  name                      String
+  fullName                  String
+  defaultBranch             String               @default("main")
+  visibility                RepositoryVisibility @default(PRIVATE)
+  indexingStatus            IndexingStatus       @default(PENDING)
+  indexingHeartbeatAt       DateTime?
+  currentRevisionId         String?
+  lastIndexedAt             DateTime?
+  contentIndexedAt          DateTime?
+  contentCommitSha          String?
+  createdAt                 DateTime             @default(now())
+  updatedAt                 DateTime             @updatedAt
+
+  workspace           Workspace             @relation("WorkspaceRepositories", fields: [workspaceId], references: [id], onDelete: Restrict)
+  defaultForWorkspace Workspace?            @relation("WorkspaceDefaultRepository")
+  currentRevision     RepositoryRevision?   @relation("RepositoryCurrentRevision", fields: [currentRevisionId, id], references: [id, repositoryId], onDelete: Restrict)
+  revisions           RepositoryRevision[]  @relation("RepositoryRevisions")
+  commits             Commit[]
+  tags                RepositoryTag[]
+  evolutionCursors    EvolutionSyncCursor[]
+  files               RepositoryFile[]
+  graphNodes          GraphNode[]
+  graphEdges          GraphEdge[]
+  graphSnapshots      GraphSnapshot[]
+  investigations      Investigation[]
+  syncUser            User?                 @relation("RepositorySyncUser", fields: [syncUserId], references: [id], onDelete: SetNull)
+  indexingJobs        RepositoryIndexJob[]
+
+  @@unique([id, workspaceId])
+  @@unique([currentRevisionId, id])
+  @@unique([workspaceId, provider, fullName])
+  @@unique([workspaceId, provider, externalId])
+  @@index([workspaceId, indexingStatus])
+  @@index([fullName])
+  @@index([syncUserId])
+}
+
+model RepositoryIndexJob {
+  id                String                   @id @default(cuid())
+  workspaceId       String
+  repositoryId      String
+  requestedByUserId String?
+  batchId           String?
+  kind              RepositoryIndexJobKind
+  status            RepositoryIndexJobStatus @default(PENDING)
+  attemptCount      Int                      @default(0)
+  availableAt       DateTime                 @default(now())
+  startedAt         DateTime?
+  completedAt       DateTime?
+  lastError         String?
+  createdAt         DateTime                 @default(now())
+  updatedAt         DateTime                 @updatedAt
+
+  workspace   Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  repository  Repository @relation(fields: [repositoryId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
+  requestedBy User?      @relation("IndexingJobRequester", fields: [requestedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([status, availableAt])
+  @@index([workspaceId, batchId, status])
+  @@index([repositoryId, createdAt])
+}
+
+model RepositoryRevision {
+  id             String         @id @default(cuid())
+  repositoryId   String
+  commitSha      String
+  branch         String?
+  message        String?
+  authorName     String?
+  authorEmail    String?
+  committedAt    DateTime?
+  indexingStatus IndexingStatus @default(PENDING)
+  indexedAt      DateTime?
+  errorMessage   String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  repository           Repository              @relation("RepositoryRevisions", fields: [repositoryId], references: [id], onDelete: Restrict)
+  currentForRepository Repository?             @relation("RepositoryCurrentRevision")
+  graphChanges         GraphChange[]
+  graphSnapshots       GraphSnapshot[]
+  investigations       Investigation[]
+  evidence             InvestigationEvidence[]
+
+  @@unique([id, repositoryId])
+  @@unique([repositoryId, commitSha])
+  @@index([repositoryId, indexingStatus])
+  @@index([repositoryId, committedAt])
+}
+
+// ============================================================================
+// 2. Repository commit history (patch text is deliberately not persisted)
+// ============================================================================
+
+model Commit {
+  id                String              @id @default(cuid())
+  repositoryId      String
+  sha               String
+  message           String
+  authorName        String?
+  authorLogin       String?
+  committedAt       DateTime
+  parentShas        String[]            @default([])
+  branchRefs        String[]            @default([])
+  additions         Int                 @default(0)
+  deletions         Int                 @default(0)
+  filesChangedCount Int                 @default(0)
+  dependencyStatus  EvolutionDataStatus @default(UNAVAILABLE)
+  symbolStatus      EvolutionDataStatus @default(UNAVAILABLE)
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  repository        Repository               @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+  files             CommitFile[]
+  symbolChanges     CommitSymbolChange[]
+  dependencyChanges CommitDependencyChange[]
+
+  @@unique([id, repositoryId])
+  @@unique([repositoryId, sha])
+  @@index([repositoryId, committedAt])
+  @@index([repositoryId, authorLogin])
+}
+
+model CommitFile {
+  id           String              @id @default(cuid())
+  commitId     String
+  repositoryId String
+  path         String
+  previousPath String?
+  status       EvolutionFileStatus
+  additions    Int                 @default(0)
+  deletions    Int                 @default(0)
+  moduleName   String?
+  moduleLayer  String?
+
+  commit Commit @relation(fields: [commitId, repositoryId], references: [id, repositoryId], onDelete: Cascade)
+
+  @@unique([commitId, path])
+  @@index([repositoryId, path])
+  @@index([commitId, status])
+}
+
+model CommitSymbolChange {
+  id         String                    @id @default(cuid())
+  commitId   String
+  path       String
+  name       String
+  kind       String
+  changeType EvolutionSymbolChangeType
+
+  commit Commit @relation(fields: [commitId], references: [id], onDelete: Cascade)
+
+  @@unique([commitId, path, name, kind])
+  @@index([commitId, changeType])
+}
+
+model CommitDependencyChange {
+  id            String                        @id @default(cuid())
+  commitId      String
+  packageName   String
+  changeType    EvolutionDependencyChangeType
+  beforeVersion String?
+  afterVersion  String?
+  manifestPath  String
+
+  commit Commit @relation(fields: [commitId], references: [id], onDelete: Cascade)
+
+  @@unique([commitId, packageName, manifestPath])
+  @@index([commitId, changeType])
+}
+
+model EvolutionSyncCursor {
+  id               String    @id @default(cuid())
+  repositoryId     String
+  branch           String
+  lastSyncedSha    String?
+  oldestSyncedSha  String?
+  etag             String?
+  backfillComplete Boolean   @default(false)
+  backfillPage     Int       @default(1)
+  lastSyncedAt     DateTime?
+  updatedAt        DateTime  @updatedAt
+
+  repository Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+
+  @@unique([repositoryId, branch])
+  @@index([repositoryId, updatedAt])
+}
+
+model RepositoryTag {
+  id                String    @id @default(cuid())
+  repositoryId      String
+  name              String
+  targetSha         String
+  targetCommittedAt DateTime?
+  createdAt         DateTime  @default(now())
+
+  repository Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+
+  @@unique([repositoryId, name])
+  @@index([repositoryId, targetCommittedAt])
+}
+
+model RepositoryFile {
+  id           String   @id @default(cuid())
+  repositoryId String
+  commitSha    String
+  filePath     String
+  language     String
+  lineCount    Int
+  byteSize     Int
+  contentHash  String
+  content      String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  repository Repository @relation(fields: [repositoryId], references: [id], onDelete: Cascade)
+
+  @@unique([repositoryId, filePath])
+  @@index([repositoryId, language])
+  @@index([updatedAt])
+  @@index([content(ops: raw("gin_trgm_ops"))], type: Gin, map: "RepositoryFile_content_trgm_idx")
+  @@index([filePath(ops: raw("gin_trgm_ops"))], type: Gin, map: "RepositoryFile_filePath_trgm_idx")
+}
+
+// ============================================================================
+// 3. Code Intelligence Graph
+// ============================================================================
+
+model GraphNode {
+  id            String        @id @default(cuid())
+  repositoryId  String
+  externalKey   String
+  kind          GraphNodeKind
+  name          String
+  qualifiedName String
+  filePath      String
+  language      String
+  startLine     Int?
+  endLine       Int?
+  startColumn   Int?
+  endColumn     Int?
+  signature     String?
+  contentHash   String?
+  metadata      Json?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  repository    Repository  @relation(fields: [repositoryId], references: [id], onDelete: Restrict)
+  outgoingEdges GraphEdge[] @relation("GraphEdgeSource")
+  incomingEdges GraphEdge[] @relation("GraphEdgeTarget")
+
+  @@unique([id, repositoryId])
+  @@unique([repositoryId, externalKey])
+  @@index([repositoryId, filePath])
+  @@index([repositoryId, kind])
+  @@index([repositoryId, name])
+}
+
+model GraphEdge {
+  id           String        @id @default(cuid())
+  repositoryId String
+  sourceNodeId String
+  targetNodeId String
+  type         GraphEdgeType
+  metadata     Json?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  repository Repository @relation(fields: [repositoryId], references: [id], onDelete: Restrict)
+  sourceNode GraphNode  @relation("GraphEdgeSource", fields: [sourceNodeId, repositoryId], references: [id, repositoryId], onDelete: Cascade)
+  targetNode GraphNode  @relation("GraphEdgeTarget", fields: [targetNodeId, repositoryId], references: [id, repositoryId], onDelete: Cascade)
+
+  @@unique([repositoryId, sourceNodeId, targetNodeId, type])
+  @@index([repositoryId, type])
+  @@index([repositoryId, sourceNodeId, type])
+  @@index([repositoryId, targetNodeId, type])
+}
+
+// ============================================================================
+// 4. Graph History
+// ============================================================================
+
+model GraphChange {
+  id           String          @id @default(cuid())
+  repositoryId String
+  revisionId   String
+  nodeId       String?
+  entityType   GraphEntityType @default(NODE)
+  entityKey    String
+  changeType   GraphChangeType
+  beforeState  Json?
+  afterState   Json?
+  createdAt    DateTime        @default(now())
+
+  revision RepositoryRevision @relation(fields: [revisionId, repositoryId], references: [id, repositoryId], onDelete: Restrict)
+
+  @@unique([revisionId, entityType, entityKey])
+  @@index([revisionId, changeType])
+  @@index([repositoryId, entityKey])
+  @@index([nodeId])
+}
+
+model GraphSnapshot {
+  id           String   @id @default(cuid())
+  repositoryId String
+  revisionId   String
+  storageKey   String   @unique
+  format       String   @default("json")
+  checksum     String?
+  nodeCount    Int
+  edgeCount    Int
+  byteSize     BigInt?
+  metadata     Json?
+  createdAt    DateTime @default(now())
+
+  repository Repository         @relation(fields: [repositoryId], references: [id], onDelete: Restrict)
+  revision   RepositoryRevision @relation(fields: [revisionId, repositoryId], references: [id, repositoryId], onDelete: Restrict)
+
+  @@unique([revisionId])
+  @@index([repositoryId, createdAt])
+  @@index([repositoryId, revisionId])
+}
+
+model WorkspaceSnapshotCleanupTask {
+  id            String    @id @default(cuid())
+  storageKeys   String[]
+  attemptCount  Int       @default(0)
+  nextAttemptAt DateTime  @default(now())
+  lastError     String?
+  createdAt     DateTime  @default(now())
+  completedAt   DateTime?
+
+  @@index([completedAt, nextAttemptAt])
+}
+
+model WorkspaceGitHubDisconnect {
+  id                String    @id @default(cuid())
+  workspaceId       String
+  requestedByUserId String
+  requestedAt       DateTime  @default(now())
+  deleteAfter       DateTime
+  canceledAt        DateTime?
+  completedAt       DateTime?
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, requestedAt])
+  @@index([deleteAfter, canceledAt, completedAt])
+}
+
+// ============================================================================
+// 5. AI Investigations
+// ============================================================================
+
+model Investigation {
+  id                         String              @id @default(cuid())
+  workspaceId                String
+  repositoryId               String
+  revisionId                 String?
+  createdById                String?
+  parentId                   String?
+  title                      String
+  scope                      String?
+  branch                     String?
+  commitSha                  String?
+  idempotencyKey             String?
+  status                     InvestigationStatus @default(OPEN)
+  stage                      String              @default("queued")
+  retrievedFileCount         Int                 @default(0)
+  retrievedLineCount         Int                 @default(0)
+  modelProvider              String?
+  modelName                  String?
+  inputTokens                Int?
+  outputTokens               Int?
+  errorMessage               String?
+  shortAnswer                Json?
+  suggestedFollowUps         Json?
+  searchesRun                Json?
+  droppedClaims              Json?
+  evidenceChanged            Boolean             @default(false)
+  creatorMembershipRemovedAt DateTime?
+  createdAt                  DateTime            @default(now())
+  updatedAt                  DateTime            @updatedAt
+
+  workspace  Workspace               @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  repository Repository              @relation(fields: [repositoryId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
+  revision   RepositoryRevision?     @relation(fields: [revisionId, repositoryId], references: [id, repositoryId], onDelete: Restrict)
+  createdBy  User?                   @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  parent     Investigation?          @relation("InvestigationThread", fields: [parentId], references: [id], onDelete: SetNull)
+  followUps  Investigation[]         @relation("InvestigationThread")
+  messages   InvestigationMessage[]
+  steps      InvestigationStep[]
+  citations  InvestigationCitation[]
+  markers    InvestigationMarker[]
+
+  @@unique([id, repositoryId])
+  @@unique([createdById, idempotencyKey])
+  @@index([workspaceId, status, updatedAt])
+  @@index([repositoryId, status, updatedAt])
+  @@index([repositoryId, createdAt])
+  @@index([createdById, createdAt])
+  @@index([revisionId])
+  @@index([parentId])
+}
+
+model InvestigationStep {
+  id              String  @id @default(cuid())
+  investigationId String
+  phase           String
+  order           Int
+  heading         String
+  description     String
+  citationIndices Int[]
+  resolved        Boolean @default(true)
+
+  investigation Investigation @relation(fields: [investigationId], references: [id], onDelete: Cascade)
+
+  @@index([investigationId, order])
+}
+
+model InvestigationCitation {
+  id                 String   @id @default(cuid())
+  investigationId    String
+  index              Int
+  filePath           String
+  startLine          Int
+  endLine            Int
+  commitSha          String?
+  symbol             String?
+  snippet            String
+  contentHash        String?
+  verificationStatus String   @default("RESOLVED")
+  changed            Boolean  @default(false)
+  createdAt          DateTime @default(now())
+
+  investigation Investigation @relation(fields: [investigationId], references: [id], onDelete: Cascade)
+
+  @@unique([investigationId, index])
+  @@index([investigationId])
+}
+
+model InvestigationMarker {
+  id              String   @id @default(cuid())
+  investigationId String
+  kind            String
+  title           String
+  body            String
+  searches        String[]
+
+  investigation Investigation @relation(fields: [investigationId], references: [id], onDelete: Cascade)
+
+  @@index([investigationId])
+}
+
+model InvestigationMessage {
+  id              String                   @id @default(cuid())
+  investigationId String
+  repositoryId    String
+  sequence        Int
+  role            InvestigationMessageRole
+  content         String
+  provider        String?
+  model           String?
+  inputTokens     Int?
+  outputTokens    Int?
+  requestId       String?
+  createdAt       DateTime                 @default(now())
+
+  investigation Investigation           @relation(fields: [investigationId, repositoryId], references: [id, repositoryId], onDelete: Cascade)
+  evidence      InvestigationEvidence[]
+
+  @@unique([id, repositoryId])
+  @@unique([investigationId, sequence])
+  @@index([requestId])
+}
+
+model InvestigationEvidence {
+  id              String   @id @default(cuid())
+  messageId       String
+  repositoryId    String
+  revisionId      String?
+  graphNodeId     String?
+  filePath        String
+  startLine       Int?
+  endLine         Int?
+  contentHash     String?
+  excerpt         String?
+  relevanceScore  Float?
+  relevanceReason String?
+  createdAt       DateTime @default(now())
+
+  message  InvestigationMessage @relation(fields: [messageId, repositoryId], references: [id, repositoryId], onDelete: Cascade)
+  revision RepositoryRevision?  @relation(fields: [revisionId, repositoryId], references: [id, repositoryId], onDelete: Restrict)
+
+  @@index([messageId])
+  @@index([graphNodeId])
+  @@index([repositoryId, filePath])
+}
