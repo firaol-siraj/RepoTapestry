@@ -51,6 +51,7 @@ const persistedShortAnswerSchema = z.array(z.object({
 const persistedStringArraySchema = z.array(z.string());
 
 export const createInvestigationSchema = z.object({
+  workspaceId: z.string().trim().min(1).optional(),
   repo: z.string().trim().min(1),
   question: z.string().trim().min(3).max(MAX_QUESTION_CHARS),
   scope: z.string().trim().max(260).optional(),
@@ -428,15 +429,67 @@ export async function createAndStartInvestigation(
   const stubGenerator = options.stubGenerator ?? (process.env.NODE_ENV !== "production" && providerConfig?.provider === "stub" ? localStubInvestigationGenerator : undefined);
 
   const workspaces = await listWorkspacesForUser(actorUserId, db);
-  const repo = await db.repository.findFirst({
-    where: {
-      workspaceId: { in: workspaces.map((w) => w.id) },
-      OR: [{ fullName: input.repo.toLowerCase() }, { id: input.repo }],
-    },
-    include: {
-      currentRevision: { select: { id: true, commitSha: true, branch: true } },
-    },
-  });
+  const parent = options.parentId
+    ? await db.investigation.findUnique({
+        where: { id: options.parentId },
+        select: { id: true, workspaceId: true, repositoryId: true },
+      })
+    : null;
+  if (options.parentId && !parent) {
+    throw new ServiceError("NOT_FOUND", 404, "Investigation not found.");
+  }
+  if (parent && input.workspaceId && input.workspaceId !== parent.workspaceId) {
+    throw new ServiceError("NOT_FOUND", 404, "Investigation not found.");
+  }
+
+  const targetWorkspaceId = parent?.workspaceId ?? input.workspaceId ?? null;
+  if (targetWorkspaceId && !workspaces.some((w) => w.id === targetWorkspaceId)) {
+    throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
+  }
+
+  const repoInclude = {
+    currentRevision: { select: { id: true, commitSha: true, branch: true } },
+  } as const;
+
+  let repo = null;
+  if (parent) {
+    repo = await db.repository.findFirst({
+      where: { id: parent.repositoryId, workspaceId: parent.workspaceId },
+      include: repoInclude,
+    });
+    if (repo && input.repo !== repo.id && input.repo.toLowerCase() !== repo.fullName.toLowerCase()) {
+      throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
+    }
+  } else if (targetWorkspaceId) {
+    repo = await db.repository.findFirst({
+      where: {
+        workspaceId: targetWorkspaceId,
+        OR: [{ fullName: input.repo.toLowerCase() }, { id: input.repo }],
+      },
+      include: repoInclude,
+    });
+  } else if (typeof db.repository.findMany === "function") {
+    const matches = await db.repository.findMany({
+      where: {
+        workspaceId: { in: workspaces.map((w) => w.id) },
+        OR: [{ fullName: input.repo.toLowerCase() }, { id: input.repo }],
+      },
+      take: 2,
+      include: repoInclude,
+    });
+    if (matches.length > 1) {
+      throw new ServiceError("BAD_REQUEST", 400, "Specify workspaceId because this repository exists in multiple workspaces.");
+    }
+    repo = matches[0] ?? null;
+  } else {
+    repo = await db.repository.findFirst({
+      where: {
+        workspaceId: { in: workspaces.map((w) => w.id) },
+        OR: [{ fullName: input.repo.toLowerCase() }, { id: input.repo }],
+      },
+      include: repoInclude,
+    });
+  }
 
   if (!repo) {
     throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
@@ -539,6 +592,15 @@ export async function createAndStartInvestigation(
         },
       });
       if (!currentRepository) throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
+      if (options.parentId) {
+        const currentParent = await tx.investigation.findFirst({
+          where: { id: options.parentId, workspaceId: repo.workspaceId, repositoryId: repo.id },
+          select: { id: true },
+        });
+        if (!currentParent) {
+          throw new ServiceError("NOT_FOUND", 404, "Investigation not found.");
+        }
+      }
       if (currentRepository.aiExcluded) {
         throw new ServiceError("FORBIDDEN", 403, AI_REPOSITORY_EXCLUDED_MESSAGE);
       }

@@ -19,7 +19,8 @@ export async function POST(
     const investigation = await createAndStartInvestigation(
       userId,
       {
-        repo: existing.repo,
+        workspaceId: existing.workspaceId,
+        repo: existing.repositoryId,
         question: existing.question,
         scope: existing.scope ?? undefined,
       },

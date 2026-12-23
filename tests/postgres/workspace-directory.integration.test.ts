@@ -250,6 +250,15 @@ describe("workspace directory PostgreSQL integration", () => {
     await updateMemberRoleForSettings(listOwnerId, workspace.id, inviterMembership.id, "MEMBER");
     await assert.rejects(acceptWorkspaceInvitationById(unverifiedId, invitationId), (error: unknown) => error instanceof ServiceError && error.statusCode === 404);
     assert.equal(await prisma.workspaceMember.count({ where: { workspaceId: workspace.id, userId: unverifiedId } }), 0);
+
+    // Owner -> Admin transfer revokes only ADMIN invitations issued by the previous owner, keeping MEMBER invitations PENDING.
+    const transferWorkspace = await makeWorkspace(listOwnerId, `wd-transfer-selective-revoke-${suffix}`);
+    const successor = await prisma.workspaceMember.create({ data: { id: `wd_transfer_succ_${suffix}`, workspaceId: transferWorkspace.id, userId: actorId, role: "MEMBER" } });
+    const adminInviteId = await makeInvitation(transferWorkspace.id, `admin-invite-${suffix}@example.test`, { role: "ADMIN", invitedById: listOwnerId });
+    const memberInviteId = await makeInvitation(transferWorkspace.id, `member-invite-${suffix}@example.test`, { role: "MEMBER", invitedById: listOwnerId });
+    await transferOwnershipForSettings(listOwnerId, transferWorkspace.id, { targetMemberId: successor.id, confirmationSlug: transferWorkspace.slug });
+    assert.equal((await prisma.workspaceInvitation.findUniqueOrThrow({ where: { id: adminInviteId }, select: { status: true } })).status, "REVOKED");
+    assert.equal((await prisma.workspaceInvitation.findUniqueOrThrow({ where: { id: memberInviteId }, select: { status: true } })).status, "PENDING");
   });
 
   it("serializes acceptance with revoke and resend; a replaced bearer token cannot be replayed", async () => {

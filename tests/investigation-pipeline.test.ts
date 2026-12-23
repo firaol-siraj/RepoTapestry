@@ -406,7 +406,10 @@ describe("investigation-pipeline-service", () => {
     clearRepositoryAccessCache();
     const now = new Date();
     const mockDb = {
-      investigation: { updateMany: async () => ({ count: 0 }) },
+      investigation: {
+        findUnique: async () => ({ id: "inv-parent", workspaceId: "ws_1", repositoryId: "repo_1" }),
+        updateMany: async () => ({ count: 0 }),
+      },
       workspace: {
         findUnique: async () => ({ aiInvestigationsEnabled: true }),
         findMany: async () => [{
@@ -467,7 +470,10 @@ describe("investigation-pipeline-service", () => {
           contentIndexedAt: now, indexingStatus: "READY",
         }),
       },
-      investigation: { updateMany: async () => ({ count: 0 }) },
+      investigation: {
+        findUnique: async () => ({ id: "inv-parent", workspaceId: "ws_1", repositoryId: "repo_1" }),
+        updateMany: async () => ({ count: 0 }),
+      },
     } as never;
 
     for (const parentId of [undefined, "inv-parent", "inv-rerun-parent"]) {
@@ -601,5 +607,112 @@ describe("investigation-pipeline-service", () => {
         errorMessage: "AI Investigations are disabled for this repository by workspace settings.",
       },
     });
+  });
+
+  it("identifies the repository unambiguously within one workspace and preserves parent workspaceId/repositoryId on follow-up/rerun", async () => {
+    clearRepositoryAccessCache();
+    const now = new Date();
+    const repoWs1 = {
+      id: "repo_ws1",
+      workspaceId: "ws_1",
+      owner: "acme",
+      name: "billing",
+      fullName: "acme/billing",
+      externalId: null,
+      aiExcluded: false,
+      defaultBranch: "main",
+      currentRevisionId: "rev_1",
+      currentRevision: { id: "rev_1", commitSha: "a4f9c21", branch: "main" },
+      contentCommitSha: "a4f9c21",
+      contentIndexedAt: now,
+      indexingStatus: "READY",
+    };
+    const repoWs2 = {
+      ...repoWs1,
+      id: "repo_ws2",
+      workspaceId: "ws_2",
+      currentRevisionId: "rev_2",
+      currentRevision: { id: "rev_2", commitSha: "b5e0d32", branch: "main" },
+      contentCommitSha: "b5e0d32",
+    };
+    const repos = [repoWs1, repoWs2];
+    const createdRows: Array<{ workspaceId: string; repositoryId: string; parentId: string | null }> = [];
+
+    const mockDb = {
+      workspace: {
+        findMany: async () => [
+          { id: "ws_1", name: "Alpha", slug: "alpha", createdAt: now, updatedAt: now, members: [{ role: "MEMBER" }], _count: { members: 1, repositories: 1 } },
+          { id: "ws_2", name: "Beta", slug: "beta", createdAt: now, updatedAt: now, members: [{ role: "MEMBER" }], _count: { members: 1, repositories: 1 } },
+        ],
+        findUnique: async () => ({ aiInvestigationsEnabled: true }),
+      },
+      repository: {
+        findMany: async ({ where }: { where: { workspaceId?: string | { in: string[] }; OR?: Array<{ fullName?: string; id?: string }> } }) => {
+          const allowedWs = typeof where.workspaceId === "string" ? [where.workspaceId] : where.workspaceId?.in ?? [];
+          return repos.filter((r) => allowedWs.includes(r.workspaceId) && (where.OR ? where.OR.some((c) => c.fullName === r.fullName || c.id === r.id) : true));
+        },
+        findFirst: async ({ where }: { where: { workspaceId?: string | { in: string[] }; OR?: Array<{ fullName?: string; id?: string }> } }) => {
+          const allowedWs = typeof where.workspaceId === "string" ? [where.workspaceId] : where.workspaceId?.in ?? [];
+          return repos.find((r) => allowedWs.includes(r.workspaceId) && (where.OR ? where.OR.some((c) => c.fullName === r.fullName || c.id === r.id) : true)) ?? null;
+        },
+      },
+      investigation: {
+        findUnique: async ({ where }: { where: { id?: string } }) => (
+          where.id === "inv_parent_ws2"
+            ? { id: "inv_parent_ws2", workspaceId: "ws_2", repositoryId: "repo_ws2" }
+            : null
+        ),
+        updateMany: async () => ({ count: 0 }),
+      },
+      $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
+        $queryRaw: async () => [],
+        workspaceMember: { findUnique: async () => ({ id: "m_1", role: "MEMBER" }) },
+        workspace: { findUnique: async () => ({ aiInvestigationsEnabled: true }) },
+        repository: {
+          findUnique: async ({ where }: { where: { id_workspaceId: { id: string; workspaceId: string } } }) =>
+            repos.find((r) => r.id === where.id_workspaceId.id && r.workspaceId === where.id_workspaceId.workspaceId) ?? null,
+        },
+        investigation: {
+          findFirst: async ({ where }: { where: { id: string; workspaceId: string; repositoryId: string } }) => (
+            where.id === "inv_parent_ws2" && where.workspaceId === "ws_2" && where.repositoryId === "repo_ws2"
+              ? { id: "inv_parent_ws2" }
+              : null
+          ),
+          count: async () => 0,
+          create: async ({ data }: { data: { workspaceId: string; repositoryId: string; parentId: string | null } }) => {
+            createdRows.push({ workspaceId: data.workspaceId, repositoryId: data.repositoryId, parentId: data.parentId });
+            return { id: `inv_${createdRows.length}` };
+          },
+        },
+      }),
+    } as never;
+
+    // 1. Ambiguous repo across two workspaces without workspaceId must be rejected.
+    await assert.rejects(
+      () => createAndStartInvestigation("user_a", { repo: "acme/billing", question: "Where is billing?" }, {
+        db: mockDb, accessDeps: allowedRepositoryAccess(), stubGenerator: () => ({}),
+      }),
+      (error: unknown) => error instanceof ServiceError && (error.statusCode === 400 || error.statusCode === 409),
+    );
+
+    // 2. Specifying workspaceId targets ws_2's repository unambiguously.
+    await createAndStartInvestigation("user_a", { workspaceId: "ws_2", repo: "acme/billing", question: "Where is billing?" }, {
+      db: mockDb, accessDeps: allowedRepositoryAccess(), stubGenerator: () => ({}),
+    });
+    assert.deepEqual(createdRows.at(-1), { workspaceId: "ws_2", repositoryId: "repo_ws2", parentId: null });
+
+    // 3. Follow-up/rerun keeps parent's workspaceId and repositoryId even when repo name matches ws_1 first.
+    await createAndStartInvestigation("user_a", { repo: "acme/billing", question: "Follow up on billing?" }, {
+      db: mockDb, accessDeps: allowedRepositoryAccess(), parentId: "inv_parent_ws2", stubGenerator: () => ({}),
+    });
+    assert.deepEqual(createdRows.at(-1), { workspaceId: "ws_2", repositoryId: "repo_ws2", parentId: "inv_parent_ws2" });
+
+    // 4. Parent from another workspace is rejected.
+    await assert.rejects(
+      () => createAndStartInvestigation("user_a", { workspaceId: "ws_1", repo: "acme/billing", question: "Cross workspace parent?" }, {
+        db: mockDb, accessDeps: allowedRepositoryAccess(), parentId: "inv_parent_ws2", stubGenerator: () => ({}),
+      }),
+      (error: unknown) => error instanceof ServiceError && error.statusCode === 404,
+    );
   });
 });

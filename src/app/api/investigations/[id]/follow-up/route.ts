@@ -19,7 +19,11 @@ export async function POST(
     const body = (await request.json()) as Record<string, unknown>;
     const investigation = await createAndStartInvestigation(
       userId,
-      { ...body, repo: parent.repo },
+      {
+        ...body,
+        workspaceId: typeof body.workspaceId === "string" ? body.workspaceId : parent.workspaceId,
+        repo: parent.repositoryId,
+      },
       { parentId: parent.id },
     );
     return NextResponse.json({ investigation }, { status: 201 });

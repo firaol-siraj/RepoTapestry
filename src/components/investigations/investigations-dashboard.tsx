@@ -371,6 +371,7 @@ export function InvestigationsDashboard({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          workspaceId: report?.workspaceId ?? workspaceId,
           repo: selectedRepo,
           question: promptText.trim(),
           scope: scopeChip ?? undefined,

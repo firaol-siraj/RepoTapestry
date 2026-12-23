@@ -297,9 +297,26 @@ async function lockInvitationForMutation(tx: PrismaExecutor, workspaceId: string
   await tx.$queryRaw`SELECT "id" FROM "WorkspaceInvitation" WHERE "id" = ${invitationId} AND "workspaceId" = ${workspaceId} FOR UPDATE`;
 }
 
-async function revokePendingInvitationsForUser(tx: PrismaExecutor, workspaceId: string, userId: string, now = new Date()): Promise<number> {
+async function revokePendingInvitationsForUser(
+  tx: PrismaExecutor,
+  workspaceId: string,
+  userId: string,
+  newRole: WorkspaceRole | null = null,
+  now = new Date(),
+): Promise<number> {
+  const disallowedRoles = newRole === "OWNER"
+    ? []
+    : newRole === "ADMIN"
+      ? (["ADMIN"] as const)
+      : null;
+  if (disallowedRoles && disallowedRoles.length === 0) return 0;
   const updated = await tx.workspaceInvitation.updateMany({
-    where: { workspaceId, invitedById: userId, status: "PENDING" },
+    where: {
+      workspaceId,
+      invitedById: userId,
+      status: "PENDING",
+      ...(disallowedRoles ? { role: { in: [...disallowedRoles] } } : {}),
+    },
     data: { status: "REVOKED", revokedAt: now },
   });
   return updated.count;
@@ -532,7 +549,7 @@ export async function updateMemberRoleForSettings(actorUserId: string, workspace
     const updated = await tx.workspaceMember.update({ where: { id: memberId }, data: { role }, include: { user: { select: { id: true, name: true, email: true, avatarUrl: true } } } });
     const roleRank: Record<WorkspaceRole, number> = { MEMBER: 1, ADMIN: 2, OWNER: 3 };
     if (roleRank[role] < roleRank[target.role]) {
-      await revokePendingInvitationsForUser(tx, workspaceId, target.userId);
+      await revokePendingInvitationsForUser(tx, workspaceId, target.userId, role);
     }
     await tx.workspaceAuditLog.create({ data: { id: randomUUID(), workspaceId, actorUserId, action: "MEMBER_ROLE_CHANGED", affectedCount: 1 } });
     return { ...updated, user: { ...updated.user, email: actor.role === "MEMBER" ? null : updated.user.email } };
@@ -593,7 +610,7 @@ export async function transferOwnershipForSettings(
       data: { role: "ADMIN" },
     });
     await tx.workspaceMember.update({ where: { id: target.id }, data: { role: "OWNER" } });
-    await revokePendingInvitationsForUser(tx, workspaceId, actorUserId);
+    await revokePendingInvitationsForUser(tx, workspaceId, actorUserId, "ADMIN");
     await tx.workspaceAuditLog.create({
       data: {
         id: randomUUID(),
