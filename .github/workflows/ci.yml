@@ -31,7 +31,6 @@ jobs:
       BETTER_AUTH_URL: http://127.0.0.1:3000
       BETTER_AUTH_SECRET: ci-only-test-secret-minimum-32-characters
       AUTH_TRUSTED_PROXIES: 127.0.0.1/32
-      NODE_ENV: test
 
     steps:
       - name: Checkout repository
@@ -56,7 +55,7 @@ jobs:
         run: npx prisma validate
 
       - name: Type check
-        run: npx tsc --noEmit
+        run: npx next typegen && npx tsc --noEmit
 
       - name: Lint
         run: npm run lint
