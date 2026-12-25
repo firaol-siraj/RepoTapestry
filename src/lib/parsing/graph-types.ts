@@ -1,6 +1,9 @@
 import type { GraphEdgeType, GraphNodeKind } from "@/generated/prisma/enums";
 import type { ExtractedGitMetadata } from "@/lib/git/git-metadata-service";
-import type { SkippedSourceFile } from "@/lib/parsing/source-discovery-service";
+import type {
+  SkippedSourceFile,
+  SourceDiscoveryTruncationReason,
+} from "@/lib/parsing/source-discovery-service";
 
 export interface ParsedGraphNode {
   readonly externalKey: string;
@@ -55,8 +58,13 @@ export interface ParsedRepositorySnapshot {
   readonly metadata: ExtractedGitMetadata;
   readonly discoveredFileCount: number;
   readonly skippedFiles: readonly SkippedSourceFile[];
+  readonly skippedFileCount?: number;
+  readonly skippedFilesOmittedCount?: number;
   readonly truncated: boolean;
+  readonly truncationReason?: SourceDiscoveryTruncationReason | null;
   readonly diagnostics: readonly ParsedFileDiagnostic[];
+  readonly diagnosticCount?: number;
+  readonly diagnosticsOmittedCount?: number;
   readonly graph: NormalizedParsedGraph;
   readonly searchFiles?: readonly IndexedSearchFileInput[];
 }

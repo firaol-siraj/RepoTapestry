@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { decryptOAuthToken, setTokenUtil } from "better-auth/oauth2";
 import {
   EnvConfigurationError,
   validateGitHubOAuthEnv,
@@ -7,6 +8,7 @@ import {
 import { mapGitHubOAuthError } from "../src/lib/integrations/github-errors";
 import { ServiceError, toHttpErrorResponse } from "../src/lib/services/errors";
 import {
+  getGitHubAccessTokenForUser,
   getGitHubConnectionStatus,
   type GitHubAccountQueryRow,
   type GitHubIntegrationDb,
@@ -244,5 +246,31 @@ describe("GitHub status API unauthorized response", () => {
         message: "Authentication required.",
       },
     });
+  });
+
+  it("encrypts new OAuth tokens and still handles legacy plaintext tokens when encryptOAuthTokens is enabled", async () => {
+    const ctx = {
+      secretConfig: "test-secret-at-least-32-characters-long-1234",
+      options: { account: { encryptOAuthTokens: true } },
+    } as never;
+    const rawToken = "gho_exampleTokenForEncryptionTest12345";
+    const stored = await setTokenUtil(rawToken, ctx);
+    assert.ok(stored && stored !== rawToken);
+    assert.equal(await decryptOAuthToken(stored, ctx), rawToken);
+    // Legacy plaintext token already stored before encryption was enabled still resolves.
+    assert.equal(await decryptOAuthToken(rawToken, ctx), rawToken);
+
+    // If token decryption/resolution fails, user is asked to reconnect (401).
+    const mockDb = {
+      account: {
+        findMany: async () => [
+          { id: "acc_gh", providerId: "github", scope: "read:user", createdAt: new Date(), updatedAt: new Date() },
+        ],
+      },
+    };
+    await assert.rejects(
+      () => getGitHubAccessTokenForUser("user_1", { db: mockDb, resolveToken: async () => null }),
+      (err: unknown) => err instanceof ServiceError && err.statusCode === 401 && /reconnect/i.test(err.message),
+    );
   });
 });

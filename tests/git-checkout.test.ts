@@ -7,13 +7,16 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { ZodError } from "zod";
 import {
+  buildGitCloneArgs,
+  buildGitFetchArgs,
+  buildGitProtocolEnv,
   checkoutGitRepository,
   runGitCommand,
   withTemporaryGitCheckout,
 } from "../src/lib/git/git-checkout-service";
 import { extractGitMetadata } from "../src/lib/git/git-metadata-service";
 import { checkoutAndParseRepository } from "../src/lib/parsing/repository-parse-service";
-import { ServiceError } from "../src/lib/services/errors";
+import { IngestionCancelledError, ServiceError } from "../src/lib/services/errors";
 
 const execFileAsync = promisify(execFile);
 
@@ -253,6 +256,134 @@ describe("git-checkout-service & git-metadata-service", () => {
             e.type === "CALLS",
         ),
       );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("enforces hardened Git security flags and HTTPS-only protocol for GitHub checkouts", () => {
+    const cloneArgs = buildGitCloneArgs(
+      "github",
+      "https://github.com/octocat/hello-world.git",
+      "/tmp/checkout",
+      "main",
+    );
+    assert.ok(cloneArgs.includes("core.symlinks=false"));
+    assert.ok(cloneArgs.includes("submodule.recurse=false"));
+    assert.ok(cloneArgs.includes("core.hooksPath=/dev/null"));
+    assert.ok(cloneArgs.includes("--no-tags"));
+    assert.ok(cloneArgs.includes("--single-branch"));
+    assert.ok(cloneArgs.includes("--depth"));
+    assert.ok(cloneArgs.includes("--branch"));
+
+    const fetchArgs = buildGitFetchArgs(
+      "https://github.com/octocat/hello-world.git",
+      "0123456789abcdef0123456789abcdef01234567",
+    );
+    assert.ok(fetchArgs.includes("core.symlinks=false"));
+    assert.ok(fetchArgs.includes("submodule.recurse=false"));
+    assert.ok(fetchArgs.includes("core.hooksPath=/dev/null"));
+    assert.ok(fetchArgs.includes("--no-tags"));
+
+    assert.equal(buildGitProtocolEnv("github").GIT_ALLOW_PROTOCOL, "https");
+    assert.equal(buildGitProtocolEnv("github").GIT_TERMINAL_PROMPT, "0");
+    assert.equal(buildGitProtocolEnv("local").GIT_ALLOW_PROTOCOL, "file");
+  });
+
+  it("clones a public GitHub URL without OAuth and uses askpass only for authenticated clones", async () => {
+    const publicCalls: Array<{
+      args: readonly string[];
+      env?: Record<string, string>;
+    }> = [];
+    const publicHandle = await checkoutGitRepository(
+      { type: "github", owner: "vercel", name: "next.js", userId: null },
+      {},
+      {
+        runGitCommand: async (args, options) => {
+          publicCalls.push({ args, env: options?.env });
+          return { stdout: "", stderr: "" };
+        },
+      },
+    );
+    try {
+      assert.equal(publicCalls.length, 1);
+      assert.ok(publicCalls[0]?.args.includes("https://github.com/vercel/next.js.git"));
+      assert.equal(publicCalls[0]?.env?.GIT_ALLOW_PROTOCOL, "https");
+      assert.equal(publicCalls[0]?.env?.GIT_TERMINAL_PROMPT, "0");
+      assert.equal(publicCalls[0]?.env?.GIT_ASKPASS, undefined);
+      assert.equal(publicCalls[0]?.env?.REPOTAPESTRY_GIT_TOKEN, undefined);
+    } finally {
+      await publicHandle.cleanup();
+    }
+
+    const token = "gho_clone_test_secret";
+    const authenticatedCalls: Array<{
+      args: readonly string[];
+      env?: Record<string, string>;
+    }> = [];
+    const authenticatedHandle = await checkoutGitRepository(
+      { type: "github", owner: "acme", name: "private-core", userId: "user_1" },
+      {},
+      {
+        getAccessToken: async () => token,
+        runGitCommand: async (args, options) => {
+          authenticatedCalls.push({ args, env: options?.env });
+          return { stdout: "", stderr: "" };
+        },
+      },
+    );
+    try {
+      const call = authenticatedCalls[0];
+      assert.ok(call?.args.includes("https://github.com/acme/private-core.git"));
+      assert.equal(call?.env?.GIT_ALLOW_PROTOCOL, "https");
+      assert.equal(call?.env?.GIT_TERMINAL_PROMPT, "0");
+      assert.ok(call?.env?.GIT_ASKPASS);
+      assert.equal(call?.env?.REPOTAPESTRY_GIT_TOKEN, token);
+      assert.equal(call?.args.some((argument) => argument.includes(token)), false);
+      const askPassPath = call?.env?.GIT_ASKPASS;
+      assert.ok(askPassPath);
+      await assert.rejects(() => fs.stat(askPassPath));
+    } finally {
+      await authenticatedHandle.cleanup();
+    }
+  });
+
+  it("does not materialize symlinks during Git checkout and cleans up on cancellation", async () => {
+    const fixture = await createTempFixtureRepo();
+    const controller = new AbortController();
+    controller.abort();
+
+    try {
+      await assert.rejects(
+        () =>
+          withTemporaryGitCheckout(
+            { type: "local", localPath: fixture.repoDir },
+            { ref: "main" },
+            async () => {
+              throw new Error("should not execute");
+            },
+            {},
+            { signal: controller.signal },
+          ),
+        (err: unknown) => err instanceof IngestionCancelledError,
+      );
+
+      const stages: string[] = [];
+      await withTemporaryGitCheckout(
+        { type: "local", localPath: fixture.repoDir },
+        { ref: "main" },
+        async ({ checkoutDir }) => {
+          const stat = await fs.stat(checkoutDir);
+          assert.equal(stat.isDirectory(), true);
+        },
+        {},
+        {
+          onProgress: (event) => {
+            stages.push(event.stage);
+          },
+        },
+      );
+      assert.deepEqual(stages, ["cloning", "checkout_complete"]);
     } finally {
       await fixture.cleanup();
     }

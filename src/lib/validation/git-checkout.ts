@@ -46,7 +46,12 @@ export const gitCheckoutSourceSchema = z.discriminatedUnion("type", [
       .min(1)
       .max(100)
       .regex(REPO_SEGMENT_REGEX, "Invalid GitHub repository name."),
-    userId: z.string().trim().min(1, "User ID is required for GitHub checkout."),
+    userId: z
+      .string()
+      .trim()
+      .min(1, "User ID cannot be empty for GitHub checkout.")
+      .nullable()
+      .optional(),
   }),
   z.object({
     type: z.literal("local"),
@@ -58,14 +63,24 @@ export const gitCheckoutSourceSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
+export const DEFAULT_MAX_TOTAL_DISCOVERY_BYTES = 50 * 1024 * 1024;
+
 export const sourceDiscoveryOptionsSchema = z.object({
   maxFiles: z.number().int().min(1).max(20_000).default(2_000),
+  maxEntries: z.number().int().min(1).max(500_000).default(100_000),
+  maxDepth: z.number().int().min(1).max(256).default(64),
   maxFileSizeBytes: z
     .number()
     .int()
     .min(1)
     .max(512 * 1024)
     .default(512 * 1024),
+  maxTotalBytes: z
+    .number()
+    .int()
+    .min(1)
+    .max(200 * 1024 * 1024)
+    .default(DEFAULT_MAX_TOTAL_DISCOVERY_BYTES),
   skipBuiltIns: z.boolean().default(true),
   exclusionPatterns: z.string().max(40_000).default(""),
 });

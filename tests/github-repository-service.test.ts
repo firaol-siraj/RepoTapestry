@@ -22,9 +22,11 @@ import {
 } from "../src/lib/services/github-integration-service";
 import {
   discoverGitHubRepositories,
+  importGitHubRepositoryAndEnqueue,
   importGitHubRepositoryToWorkspace,
   syncWorkspaceGitHubRepository,
 } from "../src/lib/services/github-repository-service";
+import { parseGitHubRepositoryUrl } from "../src/lib/validation/github";
 import type { PrismaExecutor } from "../src/lib/services/workspace-service";
 
 interface MockMember {
@@ -493,7 +495,7 @@ describe("github-repository-service", () => {
           name: "Api",
           fullName: "Acme/Api",
           description: "Authoritative description",
-          visibility: "PRIVATE",
+          visibility: "PUBLIC",
           defaultBranch: "trunk",
           url: "https://github.com/Acme/Api",
         };
@@ -548,9 +550,68 @@ describe("github-repository-service", () => {
     assert.equal(imported.externalId, "4242");
     assert.equal(imported.fullName, "acme/api");
     assert.equal(imported.defaultBranch, "trunk");
-    assert.equal(imported.visibility, "PRIVATE");
+    assert.equal(imported.visibility, "PUBLIC");
     assert.equal(imported.indexingStatus, "PENDING");
     assert.equal(JSON.stringify(imported).includes(secretToken), false);
+
+    // INTERNAL repositories are rejected at import; PRIVATE requires connected GitHub OAuth
+    await assert.rejects(
+      () =>
+        importGitHubRepositoryToWorkspace(
+          "admin_1",
+          "ws_1",
+          { owner: "Acme", name: "internal-repo" },
+          {
+            db,
+            getAccessToken: async () => secretToken,
+            githubClient: {
+              ...defaultGitHubClient,
+              getRepositoryByFullName: async () => ({
+                externalId: "9001",
+                owner: "Acme",
+                name: "internal-repo",
+                fullName: "Acme/internal-repo",
+                description: null,
+                visibility: "INTERNAL",
+                defaultBranch: "main",
+                url: "https://github.com/Acme/internal-repo",
+              }),
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ServiceError && err.code === "BAD_REQUEST" && err.statusCode === 400,
+    );
+
+    await assert.rejects(
+      () =>
+        importGitHubRepositoryToWorkspace(
+          "admin_1",
+          "ws_1",
+          { url: "https://github.com/Acme/private-repo" },
+          {
+            db,
+            getAccessToken: async () => {
+              throw new ServiceError("BAD_REQUEST", 400, "No GitHub account linked.");
+            },
+            githubClient: {
+              ...defaultGitHubClient,
+              getRepositoryByFullName: async () => ({
+                externalId: "9002",
+                owner: "Acme",
+                name: "private-repo",
+                fullName: "Acme/private-repo",
+                description: null,
+                visibility: "PRIVATE",
+                defaultBranch: "main",
+                url: "https://github.com/Acme/private-repo",
+              }),
+            },
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ServiceError && err.code === "UNAUTHORIZED" && err.statusCode === 401,
+    );
 
     // Duplicate import returns 409 CONFLICT
     await assert.rejects(
@@ -687,5 +748,193 @@ describe("github-repository-service", () => {
         err.statusCode === 404,
     );
     assert.equal(repositories[0].fullName, "new-org/new-name");
+  });
+});
+
+describe("GitHub URL import", () => {
+  it("validates strict GitHub HTTPS URLs and rejects unsafe or malformed URLs", () => {
+    assert.deepEqual(parseGitHubRepositoryUrl("https://github.com/vercel/next.js"), {
+      owner: "vercel",
+      name: "next.js",
+    });
+    assert.deepEqual(parseGitHubRepositoryUrl("https://github.com/vercel/next.js.git/"), {
+      owner: "vercel",
+      name: "next.js",
+    });
+
+    const invalidUrls = [
+      "",
+      "http://github.com/vercel/next.js",
+      "ssh://git@github.com/vercel/next.js.git",
+      "git://github.com/vercel/next.js.git",
+      "file:///tmp/repo",
+      "https://gitlab.com/vercel/next.js",
+      "https://user:pass@github.com/vercel/next.js",
+      "https://github.com/vercel/next.js?tab=readme",
+      "https://github.com/vercel/next.js#readme",
+      "https://github.com/vercel/next.js/tree/main",
+      "https://github.com/vercel",
+      "https://github.com/vercel/..",
+      "https://github.com/vercel%2fother/next.js",
+      "https://github.com/vercel//next.js",
+      "https://github.com/vercel/next.js//",
+      "https://github.com//vercel/next.js",
+    ];
+    for (const url of invalidUrls) {
+      assert.equal(parseGitHubRepositoryUrl(url), null, `Expected invalid URL to be rejected: ${url}`);
+    }
+  });
+
+  it("omits Authorization for public API lookups without OAuth and preserves it when connected", async () => {
+    const capturedHeaders: Headers[] = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      capturedHeaders.push(new Headers(init?.headers));
+      return new Response(
+        JSON.stringify({
+          id: 70107786,
+          name: "next.js",
+          full_name: "vercel/next.js",
+          description: null,
+          private: false,
+          default_branch: "canary",
+          html_url: "https://github.com/vercel/next.js",
+          owner: { login: "vercel" },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    await getGitHubRepositoryByFullName(null, "vercel", "next.js", fetchImpl);
+    await getGitHubRepositoryByFullName(
+      "gho_private_token",
+      "vercel",
+      "next.js",
+      fetchImpl,
+    );
+
+    assert.equal(capturedHeaders[0]?.has("authorization"), false);
+    assert.equal(capturedHeaders[1]?.get("authorization"), "Bearer gho_private_token");
+  });
+
+  it("imports public repositories by URL without OAuth and supports private repositories with OAuth", async () => {
+    const { db, repositories } = createMockDb([
+      { id: "m1", workspaceId: "ws_1", userId: "owner_1", role: "OWNER" },
+    ]);
+
+    const seenTokens: Array<string | null> = [];
+    const publicImported = await importGitHubRepositoryToWorkspace(
+      "owner_1",
+      "ws_1",
+      { url: "https://github.com/vercel/next.js" },
+      {
+        db,
+        getAccessToken: async () => {
+          throw new ServiceError("BAD_REQUEST", 400, "No GitHub account linked.");
+        },
+        githubClient: {
+          ...defaultGitHubClient,
+          getRepositoryByFullName: async (token, owner, name) => {
+            seenTokens.push(token);
+            return {
+              externalId: "70107786",
+              owner,
+              name,
+              fullName: `${owner}/${name}`,
+              description: null,
+              visibility: "PUBLIC",
+              defaultBranch: "canary",
+              url: `https://github.com/${owner}/${name}`,
+            };
+          },
+        },
+      },
+    );
+
+    assert.equal(seenTokens[0], null);
+    assert.equal(publicImported.fullName, "vercel/next.js");
+    assert.equal(publicImported.defaultBranch, "canary");
+    assert.equal(publicImported.visibility, "PUBLIC");
+
+    const privateImported = await importGitHubRepositoryToWorkspace(
+      "owner_1",
+      "ws_1",
+      { url: "https://github.com/acme/private-core" },
+      {
+        db,
+        getAccessToken: async () => "gho_valid_private_token",
+        githubClient: {
+          ...defaultGitHubClient,
+          getRepositoryByFullName: async (token, owner, name) => {
+            seenTokens.push(token);
+            return {
+              externalId: "8888",
+              owner,
+              name,
+              fullName: `${owner}/${name}`,
+              description: null,
+              visibility: "PRIVATE",
+              defaultBranch: "main",
+              url: `https://github.com/${owner}/${name}`,
+            };
+          },
+        },
+      },
+    );
+
+    assert.equal(seenTokens[1], "gho_valid_private_token");
+    assert.equal(privateImported.visibility, "PRIVATE");
+    assert.equal(repositories.length, 2);
+  });
+
+  it("rolls back repository creation atomically if job enqueueing fails", async () => {
+    const { db, repositories } = createMockDb([
+      { id: "m1", workspaceId: "ws_1", userId: "owner_1", role: "OWNER" },
+    ]);
+
+    // Mock DB without repositoryIndexJob causes enqueueManualIndexJobInTx to throw inside the transaction
+    let committedRepos = 0;
+    const transactionalDb = {
+      ...db,
+      $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => {
+        const snapshotLen = repositories.length;
+        try {
+          const res = await fn(db);
+          committedRepos = repositories.length;
+          return res;
+        } catch (err) {
+          repositories.length = snapshotLen;
+          throw err;
+        }
+      },
+    };
+
+    await assert.rejects(() =>
+      importGitHubRepositoryAndEnqueue(
+        "owner_1",
+        "ws_1",
+        { url: "https://github.com/vercel/next.js" },
+        {
+          db: transactionalDb as unknown as PrismaExecutor,
+          getAccessToken: async () => {
+            throw new ServiceError("BAD_REQUEST", 400, "No GitHub account linked.");
+          },
+          githubClient: {
+            ...defaultGitHubClient,
+            getRepositoryByFullName: async (_t, owner, name) => ({
+              externalId: "70107786",
+              owner,
+              name,
+              fullName: `${owner}/${name}`,
+              description: null,
+              visibility: "PUBLIC",
+              defaultBranch: "canary",
+              url: `https://github.com/${owner}/${name}`,
+            }),
+          },
+        },
+      ),
+    );
+    assert.equal(committedRepos, 0);
+    assert.equal(repositories.length, 0);
   });
 });

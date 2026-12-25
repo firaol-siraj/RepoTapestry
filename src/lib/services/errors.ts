@@ -32,6 +32,43 @@ export function isServiceError(error: unknown): error is ServiceError {
   return error instanceof ServiceError;
 }
 
+export class IngestionCancelledError extends Error {
+  readonly code = "INGESTION_CANCELLED";
+
+  constructor(message = "Repository ingestion was cancelled.") {
+    super(message);
+    this.name = "IngestionCancelledError";
+  }
+}
+
+export function isCancellationError(error: unknown): boolean {
+  if (error instanceof IngestionCancelledError) {
+    return true;
+  }
+  if (error instanceof Error && error.name === "AbortError") {
+    return true;
+  }
+  if (
+    error &&
+    typeof error === "object" &&
+    "code" in error &&
+    error.code === "ABORT_ERR"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function throwIfAborted(signal?: AbortSignal, message?: string): void {
+  if (!signal?.aborted) {
+    return;
+  }
+  if (signal.reason instanceof IngestionCancelledError) {
+    throw signal.reason;
+  }
+  throw new IngestionCancelledError(message);
+}
+
 export function toHttpErrorResponse(error: unknown): NextResponse {
   if (error instanceof ServiceError) {
     return NextResponse.json(

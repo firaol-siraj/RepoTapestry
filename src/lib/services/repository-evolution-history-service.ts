@@ -521,7 +521,7 @@ async function ensureSymbols(
     }
     inputs.push({ path: file.path, status: file.status, before: before.text, after: after.text });
   }
-  const analysis = compareSourceSymbols(inputs);
+  const analysis = await compareSourceSymbols(inputs);
   await prisma.$transaction(async (tx) => {
     await authorizeEvolutionWrite(tx, actorUserId, workspaceId, commitRow.repositoryId);
     await tx.commitSymbolChange.deleteMany({ where: { commitId: commitRow.id } });

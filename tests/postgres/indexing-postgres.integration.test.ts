@@ -1,9 +1,11 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import "dotenv/config";
 import { prisma } from "../../src/lib/prisma";
 import { LocalFilesystemSnapshotStore } from "../../src/lib/indexing/snapshot-store";
@@ -17,8 +19,17 @@ import {
   indexWorkspaceRepository,
   recoverStuckIndexingLock,
 } from "../../src/lib/services/indexing-service";
+import {
+  cancelRepositoryIndexJob,
+  enqueueManualIndexJob,
+  getRepositoryIndexJob,
+} from "../../src/lib/services/indexing-job-service";
 import { processQueuedIndexJobs, recoverStaleIndexJobs } from "../../src/lib/services/indexing-maintenance-service";
+import { importGitHubRepositoryAndEnqueue } from "../../src/lib/services/github-repository-service";
 import { deleteRepositoriesWithDependencies, deleteWorkspace } from "../../src/lib/services/workspace-service";
+import { checkoutAndParseRepository } from "../../src/lib/parsing/repository-parse-service";
+
+const execFileAsync = promisify(execFile);
 
 function buildSyntheticSnapshot(
   commitSha: string,
@@ -544,5 +555,500 @@ describe("PostgreSQL 18 indexing integration", () => {
     assert.equal(deletedResult.failed, 0, "a deleted workspace removes its queued job without reporting a fake failed write");
     assert.equal(await prisma.repositoryIndexJob.findUnique({ where: { id: deletedJob.id } }), null);
     assert.equal(await prisma.repositoryIndexJob.count({ where: { workspaceId: deletedWorkspace.id } }), 0);
+  });
+
+  it("9. enqueues MANUAL jobs atomically, tracks progress, supports cancellation, and preserves READY snapshots on failure", async () => {
+    const asyncWsId = `pg_async_ws_${suffix}`;
+    await prisma.workspace.create({
+      data: {
+        id: asyncWsId,
+        name: `Async Job WS ${suffix}`,
+        slug: `async-job-${suffix}`,
+        members: { create: { userId: ownerId, role: "OWNER" } },
+      },
+    });
+    const repo = await prisma.repository.create({
+      data: {
+        workspaceId: asyncWsId,
+        provider: "GITHUB",
+        owner: "pg-test",
+        name: `async-manual-job-${suffix}`,
+        fullName: `pg-test/async-manual-job-${suffix}`,
+        defaultBranch: "main",
+        visibility: "PUBLIC",
+        syncUserId: ownerId,
+      },
+    });
+    createdRepoIds.push(repo.id);
+
+    const [enqueueA, enqueueB] = await Promise.all([
+      enqueueManualIndexJob(ownerId, asyncWsId, repo.id, { ref: "main" }),
+      enqueueManualIndexJob(ownerId, asyncWsId, repo.id, { ref: "main" }),
+    ]);
+    assert.equal(enqueueA.job.id, enqueueB.job.id);
+    assert.equal([enqueueA.deduplicated, enqueueB.deduplicated].filter(Boolean).length, 1);
+
+    const observedPhases: string[] = [];
+    const processed = await processQueuedIndexJobs(1, {
+      workspaceId: asyncWsId,
+      runIndex: async (_actor, _ws, _repoId, _input, deps) => {
+        deps?.onProgress?.({ stage: "cloning" });
+        observedPhases.push("cloning");
+        deps?.onProgress?.({
+          stage: "discovering",
+          discovery: { discoveredFiles: 12, skippedFiles: 1, totalBytes: 1024 },
+        });
+        observedPhases.push("discovering");
+        await new Promise((r) => setTimeout(r, 20));
+        return indexWorkspaceRepository(ownerId, asyncWsId, repo.id, {}, {
+          snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+          checkoutSource: { type: "local", localPath: "/tmp/unused" },
+          onProgress: (p) => {
+            observedPhases.push(p.stage);
+            deps?.onProgress?.(p);
+          },
+          checkoutAndParse: async () => ({
+            ...buildSyntheticSnapshot("1111111111111111111111111111111111111111", 100, 10),
+            skippedFiles: [
+              { relativePath: "img.png", reason: "binary_file" },
+              { relativePath: "big.ts", reason: "too_large" },
+              { relativePath: "over.ts", reason: "total_bytes_limit_reached" },
+            ],
+            truncated: true,
+            truncationReason: "max_total_bytes_reached",
+          }),
+        });
+      },
+    });
+    assert.equal(processed.completed, 1);
+    assert.ok(observedPhases.includes("persisting"));
+
+    const completedJob = await prisma.repositoryIndexJob.findUniqueOrThrow({ where: { id: enqueueA.job.id } });
+    assert.equal(completedJob.status, "COMPLETED");
+    assert.equal(completedJob.phase, "COMPLETED");
+    assert.equal(completedJob.commitSha, "1111111111111111111111111111111111111111");
+    assert.equal(completedJob.processedFiles, 5);
+    assert.equal(completedJob.skippedFilesCount, 3);
+    assert.equal(completedJob.truncated, true);
+
+    const savedSnapshot = await prisma.graphSnapshot.findFirstOrThrow({
+      where: { repositoryId: repo.id },
+      orderBy: { createdAt: "desc" },
+    });
+    assert.equal((savedSnapshot.metadata as Record<string, unknown>).truncationReason, "max_total_bytes_reached");
+    assert.equal((savedSnapshot.metadata as Record<string, unknown>).skippedFileCount, 3);
+
+    const readyRepoBeforeFailure = await prisma.repository.findUniqueOrThrow({ where: { id: repo.id } });
+    assert.equal(readyRepoBeforeFailure.indexingStatus, "READY");
+    assert.ok(readyRepoBeforeFailure.currentRevisionId);
+
+    // Failed reindex must preserve the existing currentRevisionId
+    const secondEnqueue = await enqueueManualIndexJob(ownerId, asyncWsId, repo.id, { ref: "main" });
+    assert.equal(secondEnqueue.deduplicated, false);
+    const failedRun = await processQueuedIndexJobs(1, {
+      workspaceId: asyncWsId,
+      runIndex: async () => {
+        throw new ServiceError("BAD_REQUEST", 422, "No TypeScript or JavaScript files were found to index.");
+      },
+    });
+    assert.equal(failedRun.failed, 1);
+    const repoAfterFailure = await prisma.repository.findUniqueOrThrow({ where: { id: repo.id } });
+    assert.equal(repoAfterFailure.currentRevisionId, readyRepoBeforeFailure.currentRevisionId);
+
+    // Pending cancellation
+    const thirdEnqueue = await enqueueManualIndexJob(ownerId, asyncWsId, repo.id, { ref: "main" });
+    const cancelledJob = await cancelRepositoryIndexJob(ownerId, asyncWsId, repo.id, thirdEnqueue.job.id);
+    assert.equal(cancelledJob.status, "CANCELLED");
+    assert.equal(cancelledJob.phase, "CANCELLED");
+
+    // Cross-workspace job access is rejected with 404
+    const otherWsId = `pg_other_ws_${suffix}`;
+    await prisma.workspace.create({
+      data: {
+        id: otherWsId,
+        name: `Other WS ${suffix}`,
+        slug: `other-ws-${suffix}`,
+        members: { create: { userId: ownerId, role: "OWNER" } },
+      },
+    });
+    await assert.rejects(
+      () => getRepositoryIndexJob(ownerId, otherWsId, repo.id, completedJob.id),
+      (err: unknown) => err instanceof ServiceError && err.statusCode === 404,
+    );
+    await prisma.workspace.delete({ where: { id: otherWsId } });
+    await deleteWorkspace(ownerId, asyncWsId);
+    const idx = createdRepoIds.indexOf(repo.id);
+    if (idx !== -1) createdRepoIds.splice(idx, 1);
+  });
+
+  it("10. recovers stale PROCESSING jobs while preserving READY revisions and leaving fresh jobs on other repos untouched", async () => {
+    const recoveryWsId = `pg_recovery_ws_${suffix}`;
+    await prisma.workspace.create({
+      data: {
+        id: recoveryWsId,
+        name: `Recovery WS ${suffix}`,
+        slug: `recovery-ws-${suffix}`,
+        members: { create: { userId: ownerId, role: "OWNER" } },
+      },
+    });
+    const staleRepo = await prisma.repository.create({
+      data: {
+        workspaceId: recoveryWsId,
+        provider: "GITHUB",
+        owner: "pg-test",
+        name: `stale-recovery-${suffix}`,
+        fullName: `pg-test/stale-recovery-${suffix}`,
+        defaultBranch: "main",
+        visibility: "PUBLIC",
+        syncUserId: ownerId,
+      },
+    });
+    const freshRepo = await prisma.repository.create({
+      data: {
+        workspaceId: recoveryWsId,
+        provider: "GITHUB",
+        owner: "pg-test",
+        name: `fresh-recovery-${suffix}`,
+        fullName: `pg-test/fresh-recovery-${suffix}`,
+        defaultBranch: "main",
+        visibility: "PUBLIC",
+        syncUserId: ownerId,
+        indexingStatus: "INDEXING",
+        indexingHeartbeatAt: new Date(),
+      },
+    });
+
+    await indexWorkspaceRepository(ownerId, recoveryWsId, staleRepo.id, {}, {
+      snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+      checkoutSource: { type: "local", localPath: "/tmp/unused" },
+      checkoutAndParse: async () => buildSyntheticSnapshot("2222222222222222222222222222222222222222", 10, 2),
+    });
+    const readyBefore = await prisma.repository.findUniqueOrThrow({ where: { id: staleRepo.id } });
+    assert.equal(readyBefore.indexingStatus, "READY");
+    assert.ok(readyBefore.currentRevisionId);
+
+    const staleStartedAt = new Date(Date.now() - 35 * 60 * 1000);
+    await prisma.repository.update({
+      where: { id: staleRepo.id },
+      data: { indexingStatus: "INDEXING", indexingHeartbeatAt: staleStartedAt },
+    });
+    const staleJob = await prisma.repositoryIndexJob.create({
+      data: {
+        workspaceId: recoveryWsId,
+        repositoryId: staleRepo.id,
+        requestedByUserId: ownerId,
+        kind: "MANUAL",
+        status: "PROCESSING",
+        phase: "PARSING",
+        attemptCount: 1,
+        startedAt: staleStartedAt,
+      },
+    });
+    const freshJob = await prisma.repositoryIndexJob.create({
+      data: {
+        workspaceId: recoveryWsId,
+        repositoryId: freshRepo.id,
+        requestedByUserId: ownerId,
+        kind: "MANUAL",
+        status: "PROCESSING",
+        phase: "CLONING",
+        attemptCount: 1,
+        startedAt: new Date(),
+      },
+    });
+
+    const recovered = await recoverStaleIndexJobs();
+    assert.equal(recovered.retried, 1);
+
+    const updatedStaleJob = await prisma.repositoryIndexJob.findUniqueOrThrow({ where: { id: staleJob.id } });
+    assert.equal(updatedStaleJob.status, "PENDING");
+    assert.equal(updatedStaleJob.phase, "QUEUED");
+    assert.equal(updatedStaleJob.startedAt, null);
+
+    const updatedStaleRepo = await prisma.repository.findUniqueOrThrow({ where: { id: staleRepo.id } });
+    assert.equal(updatedStaleRepo.indexingStatus, "PENDING");
+    assert.equal(updatedStaleRepo.indexingHeartbeatAt, null);
+    assert.equal(updatedStaleRepo.currentRevisionId, readyBefore.currentRevisionId);
+
+    const untouchedFreshJob = await prisma.repositoryIndexJob.findUniqueOrThrow({ where: { id: freshJob.id } });
+    assert.equal(untouchedFreshJob.status, "PROCESSING");
+    const untouchedFreshRepo = await prisma.repository.findUniqueOrThrow({ where: { id: freshRepo.id } });
+    assert.equal(untouchedFreshRepo.indexingStatus, "INDEXING");
+
+    await deleteWorkspace(ownerId, recoveryWsId);
+  });
+
+  it("11. imports public GitHub URLs atomically with a queued job, prevents duplicates, and executes without OAuth", async () => {
+    const urlWsId = `pg_url_ws_${suffix}`;
+    await prisma.workspace.create({
+      data: {
+        id: urlWsId,
+        name: `URL Import WS ${suffix}`,
+        slug: `url-import-${suffix}`,
+        members: { create: { userId: ownerId, role: "OWNER" } },
+      },
+    });
+
+    const unauthenticatedGetToken = async () => {
+      throw new ServiceError("BAD_REQUEST", 400, "No GitHub account linked.");
+    };
+    const publicGitHubClient = {
+      listAccessibleRepositories: async () => {
+        throw new Error("unused");
+      },
+      getRepositoryById: async () => {
+        throw new Error("unused");
+      },
+      getRepositoryByFullName: async (token: string | null, owner: string, name: string) => {
+        assert.equal(token, null);
+        return {
+          externalId: `70107786_${suffix}`,
+          owner,
+          name,
+          fullName: `${owner}/${name}`,
+          description: null,
+          visibility: "PUBLIC" as const,
+          defaultBranch: "canary",
+          url: `https://github.com/${owner}/${name}`,
+        };
+      },
+    };
+
+    const imported = await importGitHubRepositoryAndEnqueue(
+      ownerId,
+      urlWsId,
+      { url: "https://github.com/vercel/next.js" },
+      { getAccessToken: unauthenticatedGetToken, githubClient: publicGitHubClient },
+    );
+
+    assert.equal(imported.repository.fullName, "vercel/next.js");
+    assert.equal(imported.repository.defaultBranch, "canary");
+    assert.equal(imported.job.status, "PENDING");
+    assert.equal(imported.job.phase, "QUEUED");
+    assert.equal(imported.deduplicated, false);
+
+    const dbRepo = await prisma.repository.findUniqueOrThrow({ where: { id: imported.repository.id } });
+    assert.equal(dbRepo.syncUserId, null);
+
+    const polledJob = await getRepositoryIndexJob(
+      ownerId,
+      urlWsId,
+      imported.repository.id,
+      imported.job.id,
+      prisma,
+      {
+        skipCache: true,
+        getAccessToken: unauthenticatedGetToken,
+        githubClient: {
+          listAccessibleRepositories: async () => { throw new Error("unused"); },
+          getRepositoryByFullName: async () => { throw new Error("unused"); },
+          getRepositoryById: async (token) => {
+            assert.equal(token, null);
+            return {
+              externalId: `70107786_${suffix}`,
+              owner: "vercel",
+              name: "next.js",
+              fullName: "vercel/next.js",
+              description: null,
+              visibility: "PUBLIC",
+              defaultBranch: "canary",
+              url: "https://github.com/vercel/next.js",
+            };
+          },
+        },
+      },
+    );
+    assert.equal(polledJob.id, imported.job.id);
+
+    // Duplicate import in the same workspace returns 409 Conflict
+    await assert.rejects(
+      () =>
+        importGitHubRepositoryAndEnqueue(
+          ownerId,
+          urlWsId,
+          { url: "https://github.com/vercel/next.js.git" },
+          { getAccessToken: unauthenticatedGetToken, githubClient: publicGitHubClient },
+        ),
+      (err: unknown) => err instanceof ServiceError && err.statusCode === 409,
+    );
+
+    // Private repo without OAuth is rejected with 401
+    await assert.rejects(
+      () =>
+        importGitHubRepositoryAndEnqueue(
+          ownerId,
+          urlWsId,
+          { url: "https://github.com/acme/private-repo" },
+          {
+            getAccessToken: unauthenticatedGetToken,
+            githubClient: {
+              ...publicGitHubClient,
+              getRepositoryByFullName: async () => ({
+                externalId: `9999_${suffix}`,
+                owner: "acme",
+                name: "private-repo",
+                fullName: "acme/private-repo",
+                description: null,
+                visibility: "PRIVATE",
+                defaultBranch: "main",
+                url: "https://github.com/acme/private-repo",
+              }),
+            },
+          },
+        ),
+      (err: unknown) => err instanceof ServiceError && err.statusCode === 401,
+    );
+
+    // Worker claims and runs public URL-imported job with syncUserId === null
+    let seenCheckoutUserId: string | null | undefined = "sentinel";
+    const processed = await processQueuedIndexJobs(1, {
+      workspaceId: urlWsId,
+      runIndex: async (_actor, _ws, _repoId, _input, deps) => {
+        seenCheckoutUserId = deps?.checkoutSource?.type === "github" ? deps.checkoutSource.userId : "not-github";
+        return indexWorkspaceRepository(ownerId, urlWsId, imported.repository.id, {}, {
+          snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+          checkoutSource: { type: "local", localPath: "/tmp/unused" },
+          checkoutAndParse: async () => buildSyntheticSnapshot("3333333333333333333333333333333333333333", 12, 3),
+        });
+      },
+    });
+    assert.equal(processed.completed, 1);
+    assert.equal(seenCheckoutUserId, null);
+
+    await deleteWorkspace(ownerId, urlWsId);
+  });
+
+  it("12. serializes concurrent duplicate GitHub URL imports without duplicate repositories or jobs", async () => {
+    const raceWorkspaceId = `pg_url_race_ws_${suffix}`;
+    await prisma.workspace.create({
+      data: {
+        id: raceWorkspaceId,
+        name: `URL Import Race WS ${suffix}`,
+        slug: `url-import-race-${suffix}`,
+        members: { create: { userId: ownerId, role: "OWNER" } },
+      },
+    });
+
+    let lookupCount = 0;
+    let releaseLookups!: () => void;
+    const bothLookupsStarted = new Promise<void>((resolve) => {
+      releaseLookups = resolve;
+    });
+    const raceGitHubClient = {
+      listAccessibleRepositories: async () => { throw new Error("unused"); },
+      getRepositoryById: async () => { throw new Error("unused"); },
+      getRepositoryByFullName: async (token: string | null, owner: string, name: string) => {
+        assert.equal(token, null);
+        lookupCount += 1;
+        if (lookupCount === 2) releaseLookups();
+        await bothLookupsStarted;
+        return {
+          externalId: `race-${suffix}`,
+          owner,
+          name,
+          fullName: `${owner}/${name}`,
+          description: null,
+          visibility: "PUBLIC" as const,
+          defaultBranch: "main",
+          url: `https://github.com/${owner}/${name}`,
+        };
+      },
+    };
+    const importOnce = () =>
+      importGitHubRepositoryAndEnqueue(
+        ownerId,
+        raceWorkspaceId,
+        { url: "https://github.com/acme/url-import-race" },
+        { getAccessToken: async () => { throw new ServiceError("BAD_REQUEST", 400, "No GitHub account linked."); }, githubClient: raceGitHubClient },
+      );
+
+    try {
+      const outcomes = await Promise.allSettled([importOnce(), importOnce()]);
+      assert.equal(outcomes.filter((outcome) => outcome.status === "fulfilled").length, 1);
+      const rejected = outcomes.find((outcome) => outcome.status === "rejected");
+      assert.ok(rejected && rejected.status === "rejected");
+      assert.ok(rejected.reason instanceof ServiceError);
+      assert.equal(rejected.reason.statusCode, 409);
+      assert.equal(await prisma.repository.count({ where: { workspaceId: raceWorkspaceId } }), 1);
+      assert.equal(await prisma.repositoryIndexJob.count({ where: { workspaceId: raceWorkspaceId } }), 1);
+    } finally {
+      await deleteWorkspace(ownerId, raceWorkspaceId);
+    }
+  });
+
+  it("13. indexes a real local TypeScript repository and persists exports/imports/calls across re-index", async () => {
+    const repo = await createTestRepo("source-fixture-" + suffix);
+    const fixtureDir = await fs.mkdtemp(path.join(os.tmpdir(), "repotapestry-source-fixture-"));
+    const snapshotStore = new LocalFilesystemSnapshotStore(snapDir);
+    const git = async (...args: string[]) => execFileAsync("git", args, {
+      cwd: fixtureDir,
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+      maxBuffer: 1024 * 1024,
+    });
+    try {
+      await git("init", "-b", "main");
+      await fs.mkdir(path.join(fixtureDir, "src"), { recursive: true });
+      await fs.writeFile(path.join(fixtureDir, "tsconfig.json"), JSON.stringify({
+        compilerOptions: { baseUrl: ".", paths: { "@/*": ["src/*"] } },
+      }));
+      await fs.writeFile(path.join(fixtureDir, "src", "math.ts"), "export function double(value: number): number { return value * 2; }\n");
+      await fs.writeFile(path.join(fixtureDir, "src", "index.ts"), "import { double } from '@/math';\nexport function run() { return double(2); }\n");
+      await fs.writeFile(path.join(fixtureDir, "src", "barrel.ts"), "export { run as execute } from './index';\n");
+      await git("add", "src", "tsconfig.json");
+      await git("-c", "user.name=RepoTapestry fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "first source fixture");
+
+      const first = await indexWorkspaceRepository(ownerId, workspaceId, repo.id, {}, {
+        snapshotStore,
+        checkoutSource: { type: "local", localPath: fixtureDir },
+        checkoutAndParse: checkoutAndParseRepository,
+      });
+      assert.equal(first.status, "INDEXED");
+      assert.match(first.revision.commitSha, /^[0-9a-f]{40}$/);
+      const persistedEdges = await prisma.graphEdge.findMany({
+        where: { repositoryId: repo.id, type: { in: ["EXPORTS", "IMPORTS", "CALLS"] } },
+        include: { sourceNode: true, targetNode: true },
+      });
+      assert.ok(persistedEdges.some((edge) => edge.type === "EXPORTS" && edge.sourceNode.qualifiedName === "src/barrel.ts" && edge.targetNode.name === "run"));
+      assert.ok(persistedEdges.some((edge) => edge.type === "IMPORTS" && edge.sourceNode.qualifiedName === "src/index.ts" && edge.targetNode.qualifiedName === "src/math.ts"));
+      assert.ok(persistedEdges.some((edge) => edge.type === "CALLS" && edge.targetNode.name === "double"));
+      const firstNodeCount = await prisma.graphNode.count({ where: { repositoryId: repo.id } });
+
+      await assert.rejects(() => indexWorkspaceRepository(ownerId, workspaceId, repo.id, {}, {
+        snapshotStore,
+        checkoutSource: { type: "local", localPath: fixtureDir },
+        checkoutAndParse: async (source, options) => checkoutAndParseRepository(source, {
+          ...options,
+          parser: { maxTotalAstNodes: 1 },
+        }),
+      }));
+      const preserved = await prisma.repository.findUniqueOrThrow({ where: { id: repo.id } });
+      assert.equal(preserved.currentRevisionId, first.revision.id);
+      assert.equal((await prisma.repositoryRevision.findUniqueOrThrow({ where: { id: first.revision.id } })).indexingStatus, "READY");
+      assert.equal(await prisma.graphNode.count({ where: { repositoryId: repo.id } }), firstNodeCount);
+
+      const unchanged = await indexWorkspaceRepository(ownerId, workspaceId, repo.id, {}, {
+        snapshotStore,
+        checkoutSource: { type: "local", localPath: fixtureDir },
+        checkoutAndParse: checkoutAndParseRepository,
+      });
+      assert.equal(unchanged.status, "UNCHANGED");
+      assert.equal(await prisma.graphNode.count({ where: { repositoryId: repo.id } }), firstNodeCount);
+
+      await fs.writeFile(path.join(fixtureDir, "src", "math.ts"), "export function triple(value: number): number { return value * 3; }\n");
+      await git("add", "src/math.ts");
+      await git("-c", "user.name=RepoTapestry fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "change source fixture");
+      const second = await indexWorkspaceRepository(ownerId, workspaceId, repo.id, {}, {
+        snapshotStore,
+        checkoutSource: { type: "local", localPath: fixtureDir },
+        checkoutAndParse: checkoutAndParseRepository,
+      });
+      assert.equal(second.status, "INDEXED");
+      assert.notEqual(second.revision.commitSha, first.revision.commitSha);
+      assert.equal(await prisma.graphNode.count({ where: { repositoryId: repo.id, name: "triple" } }), 1);
+      assert.equal(await prisma.graphNode.count({ where: { repositoryId: repo.id, name: "double" } }), 0);
+      assert.ok(await prisma.graphSnapshot.findUnique({ where: { revisionId: second.revision.id } }));
+    } finally {
+      await fs.rm(fixtureDir, { recursive: true, force: true });
+    }
   });
 });

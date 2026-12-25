@@ -5,6 +5,10 @@ import type {
   RepositoryVisibility,
 } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
+import {
+  serializeRepositoryIndexJob,
+  type SerializedRepositoryIndexJob,
+} from "@/lib/services/indexing-job-service";
 import { ServiceError } from "@/lib/services/errors";
 import {
   canUserReadRepository,
@@ -13,15 +17,11 @@ import {
 } from "@/lib/services/repository-access-service";
 import {
   deleteRepositoriesWithDependencies,
-  isUniqueConstraintError,
   lockWorkspaceForMutation,
   requireWorkspaceMembership,
   type PrismaExecutor,
 } from "@/lib/services/workspace-service";
-import {
-  createRepositorySchema,
-  updateRepositorySchema,
-} from "@/lib/validation/workspace";
+import { updateRepositorySchema } from "@/lib/validation/workspace";
 
 export type RepositorySummary = {
   id: string;
@@ -35,6 +35,8 @@ export type RepositorySummary = {
   visibility: RepositoryVisibility;
   aiExcluded: boolean;
   indexingStatus: IndexingStatus;
+  indexingError: string | null;
+  indexTruncated: boolean;
   currentRevisionId: string | null;
   contentCommitSha?: string | null;
   lastIndexedAt: Date | null;
@@ -47,6 +49,8 @@ export type RepositorySummary = {
 
 export type RepositoryDetail = RepositorySummary & {
   graphEdgeCount: number;
+  indexTruncationReason?: "max_files_reached" | "max_total_bytes_reached" | null;
+  latestJob?: SerializedRepositoryIndexJob | null;
   currentRevision: {
     id: string;
     commitSha: string;
@@ -56,8 +60,21 @@ export type RepositoryDetail = RepositorySummary & {
   } | null;
 };
 
-function buildFullName(owner: string, name: string): string {
-  return `${owner}/${name}`.toLowerCase();
+export function isSnapshotTruncated(metadata: unknown): boolean {
+  if (!metadata || typeof metadata !== "object") return false;
+  return "truncated" in metadata && metadata.truncated === true;
+}
+
+export function getSnapshotTruncationReason(
+  metadata: unknown,
+): "max_files_reached" | "max_total_bytes_reached" | null {
+  if (!metadata || typeof metadata !== "object" || !("truncationReason" in metadata)) {
+    return null;
+  }
+  const reason = metadata.truncationReason;
+  return reason === "max_files_reached" || reason === "max_total_bytes_reached"
+    ? reason
+    : null;
 }
 
 export async function listRepositoriesForWorkspace(
@@ -71,6 +88,15 @@ export async function listRepositoriesForWorkspace(
   const repositories = await db.repository.findMany({
     where: { workspaceId },
     include: {
+      currentRevision: {
+        select: {
+          graphSnapshots: {
+            orderBy: { createdAt: "desc" },
+            take: 1,
+            select: { metadata: true },
+          },
+        },
+      },
       _count: {
         select: {
           revisions: true,
@@ -94,6 +120,9 @@ export async function listRepositoriesForWorkspace(
     visibility: repo.visibility,
     aiExcluded: repo.aiExcluded,
     indexingStatus: repo.indexingStatus,
+    indexingError: repo.indexingError ?? null,
+    indexTruncated: isSnapshotTruncated(repo.currentRevision?.graphSnapshots?.[0]?.metadata),
+    indexTruncationReason: getSnapshotTruncationReason(repo.currentRevision?.graphSnapshots?.[0]?.metadata),
     currentRevisionId: repo.currentRevisionId,
     contentCommitSha: repo.contentCommitSha,
     lastIndexedAt: repo.lastIndexedAt,
@@ -104,11 +133,14 @@ export async function listRepositoriesForWorkspace(
     updatedAt: repo.updatedAt,
   }));
 
-  const { repositories: readable } = await filterReadableRepositoriesForUser(
+  const { repositories: readable, githubUnavailable } = await filterReadableRepositoriesForUser(
     actorUserId,
     mapped,
     accessDeps,
   );
+  if (githubUnavailable) {
+    throw new ServiceError("BAD_GATEWAY", 502, "GitHub is unavailable. Please try again later.");
+  }
   const workspace = await db.workspace.findUnique({
     where: { id: workspaceId },
     select: { defaultRepositoryId: true },
@@ -123,66 +155,6 @@ export async function listRepositoriesForWorkspace(
     ...readable.slice(0, preferredIndex),
     ...readable.slice(preferredIndex + 1),
   ];
-}
-
-export async function createRepository(
-  actorUserId: string,
-  workspaceId: string,
-  rawInput: unknown,
-  db: PrismaExecutor = prisma,
-): Promise<RepositorySummary> {
-  const input = createRepositorySchema.parse(rawInput);
-  const fullName = buildFullName(input.owner, input.name);
-
-  try {
-    const repo = await db.$transaction(async (tx) => {
-      await lockWorkspaceForMutation(tx, workspaceId);
-      await requireWorkspaceMembership(tx, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
-      return tx.repository.create({
-        data: {
-          workspaceId,
-          provider: input.provider,
-          externalId: input.externalId ?? null,
-          owner: input.owner,
-          name: input.name,
-          fullName,
-          defaultBranch: input.defaultBranch,
-          visibility: input.visibility,
-        },
-      });
-    });
-
-    return {
-      id: repo.id,
-      workspaceId: repo.workspaceId,
-      provider: repo.provider,
-      externalId: repo.externalId,
-      owner: repo.owner,
-      name: repo.name,
-      fullName: repo.fullName,
-      defaultBranch: repo.defaultBranch,
-      visibility: repo.visibility,
-      aiExcluded: repo.aiExcluded,
-      indexingStatus: repo.indexingStatus,
-      currentRevisionId: repo.currentRevisionId,
-      contentCommitSha: repo.contentCommitSha,
-      lastIndexedAt: repo.lastIndexedAt,
-      revisionCount: 0,
-      graphNodeCount: 0,
-      investigationCount: 0,
-      createdAt: repo.createdAt,
-      updatedAt: repo.updatedAt,
-    };
-  } catch (error) {
-    if (isUniqueConstraintError(error)) {
-      throw new ServiceError(
-        "CONFLICT",
-        409,
-        "This repository is already registered in the workspace.",
-      );
-    }
-    throw error;
-  }
 }
 
 export async function getRepositoryForWorkspace(
@@ -209,7 +181,16 @@ export async function getRepositoryForWorkspace(
           branch: true,
           indexingStatus: true,
           indexedAt: true,
+          graphSnapshots: {
+            orderBy: { createdAt: "desc" },
+            take: 1,
+            select: { metadata: true },
+          },
         },
+      },
+      indexingJobs: {
+        orderBy: { createdAt: "desc" },
+        take: 1,
       },
       _count: {
         select: {
@@ -232,6 +213,9 @@ export async function getRepositoryForWorkspace(
   // when the token is missing, revoked, or GitHub cannot verify access.
   const access = await canUserReadRepository(actorUserId, repo, accessDeps);
   if (!access.allowed) {
+    if (access.unavailable) {
+      throw new ServiceError("BAD_GATEWAY", 502, "GitHub is unavailable. Please try again later.");
+    }
     throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
   }
 
@@ -247,13 +231,30 @@ export async function getRepositoryForWorkspace(
     visibility: repo.visibility,
     aiExcluded: repo.aiExcluded,
     indexingStatus: repo.indexingStatus,
+    indexingError: repo.indexingError ?? null,
+    indexTruncated: isSnapshotTruncated(repo.currentRevision?.graphSnapshots?.[0]?.metadata),
+    indexTruncationReason: getSnapshotTruncationReason(repo.currentRevision?.graphSnapshots?.[0]?.metadata),
     currentRevisionId: repo.currentRevisionId,
     lastIndexedAt: repo.lastIndexedAt,
     revisionCount: repo._count.revisions,
     graphNodeCount: repo._count.graphNodes,
     graphEdgeCount: repo._count.graphEdges,
     investigationCount: repo._count.investigations,
-    currentRevision: repo.currentRevision,
+    latestJob: Array.isArray((repo as { indexingJobs?: unknown[] }).indexingJobs) &&
+      (repo as { indexingJobs: Parameters<typeof serializeRepositoryIndexJob>[0][] }).indexingJobs[0]
+      ? serializeRepositoryIndexJob(
+          (repo as { indexingJobs: Parameters<typeof serializeRepositoryIndexJob>[0][] }).indexingJobs[0]!,
+        )
+      : null,
+    currentRevision: repo.currentRevision
+      ? {
+          id: repo.currentRevision.id,
+          commitSha: repo.currentRevision.commitSha,
+          branch: repo.currentRevision.branch,
+          indexingStatus: repo.currentRevision.indexingStatus,
+          indexedAt: repo.currentRevision.indexedAt,
+        }
+      : null,
     createdAt: repo.createdAt,
     updatedAt: repo.updatedAt,
   };
@@ -268,100 +269,147 @@ export async function updateRepository(
 ): Promise<RepositoryDetail> {
   const input = updateRepositorySchema.parse(rawInput);
 
-  try {
-    return await db.$transaction(async (tx) => {
-      await lockWorkspaceForMutation(tx, workspaceId);
-      await requireWorkspaceMembership(tx, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
+  return db.$transaction(async (tx) => {
+    await lockWorkspaceForMutation(tx, workspaceId);
+    await requireWorkspaceMembership(tx, actorUserId, workspaceId, "MANAGE_GITHUB_REPOSITORIES");
 
-      const existing = await tx.repository.findUnique({
-        where: {
-          id_workspaceId: {
-            id: repositoryId,
-            workspaceId,
-          },
+    const existing = await tx.repository.findUnique({
+      where: {
+        id_workspaceId: {
+          id: repositoryId,
+          workspaceId,
         },
-      });
-
-      if (!existing) {
-        throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
-      }
-
-      const nextOwner = input.owner ?? existing.owner;
-      const nextName = input.name ?? existing.name;
-      const nextFullName = buildFullName(nextOwner, nextName);
-
-      const updated = await tx.repository.update({
-        where: {
-          id_workspaceId: {
-            id: repositoryId,
-            workspaceId,
-          },
-        },
-        data: {
-          owner: nextOwner,
-          name: nextName,
-          fullName: nextFullName,
-          ...(input.defaultBranch !== undefined
-            ? { defaultBranch: input.defaultBranch }
-            : {}),
-          ...(input.visibility !== undefined
-            ? { visibility: input.visibility }
-            : {}),
-        },
-        include: {
-          currentRevision: {
-            select: {
-              id: true,
-              commitSha: true,
-              branch: true,
-              indexingStatus: true,
-              indexedAt: true,
-            },
-          },
-          _count: {
-            select: {
-              revisions: true,
-              graphNodes: true,
-              graphEdges: true,
-              investigations: true,
-            },
-          },
-        },
-      });
-
-      return {
-        id: updated.id,
-        workspaceId: updated.workspaceId,
-        provider: updated.provider,
-        externalId: updated.externalId,
-        owner: updated.owner,
-        name: updated.name,
-        fullName: updated.fullName,
-        defaultBranch: updated.defaultBranch,
-        visibility: updated.visibility,
-        aiExcluded: updated.aiExcluded,
-        indexingStatus: updated.indexingStatus,
-        currentRevisionId: updated.currentRevisionId,
-        lastIndexedAt: updated.lastIndexedAt,
-        revisionCount: updated._count.revisions,
-        graphNodeCount: updated._count.graphNodes,
-        graphEdgeCount: updated._count.graphEdges,
-        investigationCount: updated._count.investigations,
-        currentRevision: updated.currentRevision,
-        createdAt: updated.createdAt,
-        updatedAt: updated.updatedAt,
-      };
+      },
     });
-  } catch (error) {
-    if (isUniqueConstraintError(error)) {
-      throw new ServiceError(
-        "CONFLICT",
-        409,
-        "A repository with this name already exists in the workspace.",
-      );
+
+    if (!existing) {
+      throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
     }
-    throw error;
-  }
+
+    const updated = await tx.repository.update({
+      where: {
+        id_workspaceId: {
+          id: repositoryId,
+          workspaceId,
+        },
+      },
+      data: {
+        ...(input.aiExcluded !== undefined ? { aiExcluded: input.aiExcluded } : {}),
+        ...(input.trackedBranchOverride !== undefined
+          ? { trackedBranchOverride: input.trackedBranchOverride }
+          : {}),
+      },
+      include: {
+        currentRevision: {
+          select: {
+            id: true,
+            commitSha: true,
+            branch: true,
+            indexingStatus: true,
+            indexedAt: true,
+            graphSnapshots: {
+              orderBy: { createdAt: "desc" },
+              take: 1,
+              select: { metadata: true },
+            },
+          },
+        },
+        _count: {
+          select: {
+            revisions: true,
+            graphNodes: true,
+            graphEdges: true,
+            investigations: true,
+          },
+        },
+      },
+    });
+
+    return {
+      id: updated.id,
+      workspaceId: updated.workspaceId,
+      provider: updated.provider,
+      externalId: updated.externalId,
+      owner: updated.owner,
+      name: updated.name,
+      fullName: updated.fullName,
+      defaultBranch: updated.defaultBranch,
+      visibility: updated.visibility,
+      aiExcluded: updated.aiExcluded,
+      indexingStatus: updated.indexingStatus,
+      indexingError: updated.indexingError ?? null,
+      indexTruncated: isSnapshotTruncated(updated.currentRevision?.graphSnapshots?.[0]?.metadata),
+      currentRevisionId: updated.currentRevisionId,
+      lastIndexedAt: updated.lastIndexedAt,
+      revisionCount: updated._count.revisions,
+      graphNodeCount: updated._count.graphNodes,
+      graphEdgeCount: updated._count.graphEdges,
+      investigationCount: updated._count.investigations,
+      currentRevision: updated.currentRevision
+        ? {
+            id: updated.currentRevision.id,
+            commitSha: updated.currentRevision.commitSha,
+            branch: updated.currentRevision.branch,
+            indexingStatus: updated.currentRevision.indexingStatus,
+            indexedAt: updated.currentRevision.indexedAt,
+          }
+        : null,
+      createdAt: updated.createdAt,
+      updatedAt: updated.updatedAt,
+    };
+  });
+}
+
+/**
+ * Read-only audit query: lists repositories missing a `syncUserId` or whose
+ * GitHub `externalId` is missing or non-numeric and needs re-verification.
+ */
+export async function listRepositoriesNeedingIdentityVerification(
+  workspaceId?: string,
+  db: PrismaExecutor = prisma,
+) {
+  const rows = await db.repository.findMany({
+    where: workspaceId ? { workspaceId } : undefined,
+    select: {
+      id: true,
+      workspaceId: true,
+      provider: true,
+      externalId: true,
+      fullName: true,
+      syncUserId: true,
+    },
+    orderBy: { createdAt: "asc" },
+  });
+
+  return rows.filter(
+    (repo) =>
+      repo.syncUserId === null ||
+      repo.externalId === null ||
+      (repo.provider === "GITHUB" && !/^\d+$/.test(repo.externalId)),
+  );
+}
+
+/**
+ * Read-only audit query: lists existing non-public repositories without deleting them.
+ */
+export async function listNonPublicRepositories(
+  workspaceId?: string,
+  db: PrismaExecutor = prisma,
+) {
+  return db.repository.findMany({
+    where: {
+      ...(workspaceId ? { workspaceId } : {}),
+      visibility: { not: "PUBLIC" },
+    },
+    select: {
+      id: true,
+      workspaceId: true,
+      externalId: true,
+      fullName: true,
+      visibility: true,
+    },
+    orderBy: { createdAt: "asc" },
+  });
 }
 
 export async function deleteRepository(

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { can } from "@/lib/settings/permissions";
+import { parseIndexEndpointResponse } from "@/lib/repositories/async-index-response";
 import {
   ArrowDownWideNarrow,
   ArrowRight,
@@ -100,23 +101,27 @@ function RepositoryRow({
   repository,
   selected,
   busy,
-  onSelect,
 }: {
   repository: RepositoryOverviewItem;
   selected: boolean;
   busy: boolean;
-  onSelect: () => void;
 }) {
+  const detailHref = `/workspaces/${encodeURIComponent(repository.workspaceId)}/repositories/${encodeURIComponent(repository.id)}`;
   return (
-    <button
-      type="button"
-      aria-pressed={selected}
-      onClick={onSelect}
-      className={`group relative grid min-h-[98px] w-full grid-cols-1 items-center gap-x-4 gap-y-3 border-b border-[#e7e6ef] px-4 py-4 text-left transition-[background-color,box-shadow] duration-150 last:border-b-0 focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#3730d5] sm:grid-cols-[minmax(0,1fr)_auto_72px] sm:px-5 ${selected ? "bg-[#f5f5fa] shadow-[inset_3px_0_0_#2a2fc9]" : "bg-white hover:bg-[#faf9fd]"}`}
+    <div
+      className={`group relative grid min-h-[98px] w-full grid-cols-1 items-center gap-x-4 gap-y-3 border-b border-[#e7e6ef] px-4 py-4 text-left transition-[background-color,box-shadow] duration-150 last:border-b-0 focus-within:z-10 focus-within:ring-2 focus-within:ring-inset focus-within:ring-[#3730d5] sm:grid-cols-[minmax(0,1fr)_auto_72px_auto] sm:px-5 ${selected ? "bg-[#f5f5fa] shadow-[inset_3px_0_0_#2a2fc9]" : "bg-white hover:bg-[#faf9fd]"}`}
     >
       <span className="min-w-0">
         <span className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-[11px] leading-4 text-[#67677e]">{repository.owner} <span className="px-0.5 text-[#a4a3b2]">/</span> <span className={`text-[17px] font-semibold tracking-[-0.02em] ${selected ? "text-[#2727bd]" : "text-[#191925]"}`}>{repository.name}</span></span>
+          <Link
+            href={detailHref}
+            className="truncate text-[11px] leading-4 text-[#67677e] after:absolute after:inset-0 focus-visible:outline-none"
+          >
+            {repository.owner} <span className="px-0.5 text-[#a4a3b2]">/</span>{" "}
+            <span className={`text-[17px] font-semibold tracking-[-0.02em] transition-colors group-hover:text-[#2727bd] ${selected ? "text-[#2727bd]" : "text-[#191925]"}`}>
+              {repository.name}
+            </span>
+          </Link>
           <CategoryDots repository={repository} />
         </span>
         <span className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#626176]">
@@ -127,7 +132,14 @@ function RepositoryRow({
       </span>
       <span className="flex items-center justify-between gap-3 sm:justify-self-end"><RepositoryStatusBadge repository={repository} busy={busy} /><span className="text-xs text-[#67677e] sm:hidden">{relativeTime(repository.activityAt)}</span></span>
       <span className="hidden text-right text-xs text-[#67677e] sm:block">{relativeTime(repository.activityAt)}</span>
-    </button>
+      <Link
+        href={detailHref}
+        className="relative z-10 inline-flex items-center gap-1 justify-self-start whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-[#5d5c70] transition-colors hover:text-[#2a2fc9] group-hover:text-[#2a2fc9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3730d5] sm:justify-self-end sm:opacity-80 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
+      >
+        View Details
+        <ArrowRight aria-hidden="true" className="h-3.5 w-3.5" />
+      </Link>
+    </div>
   );
 }
 
@@ -249,20 +261,22 @@ function indexingInformation(repository: RepositoryOverviewItem): string {
     return `An index run is in progress for ${repository.fullName}. The latest stored commit is ${commit} on ${branch}. The indexer does not record a completion percentage.`;
   }
   if (repository.indexingStatus === "FAILED") {
-    const reason = repository.revisionErrorMessage ? ` ${repository.revisionErrorMessage}` : "";
+    const detail = repository.indexingError ?? repository.revisionErrorMessage;
+    const reason = detail ? ` ${detail}` : "";
     return `The last index attempt failed.${reason} The stored snapshot is ${repository.commit ? `${commit} on ${branch}` : "not available"}.`;
   }
   if (repository.indexingStatus === "PENDING" || !repository.commit) {
     return "No completed index is stored yet. Start indexing to create the first repository snapshot.";
   }
+  const truncationNote = repository.indexTruncated ? " The file limit was reached, so this index was truncated." : "";
   if (repository.isOutOfDate) {
-    return `Indexed commit ${commit} on ${branch}, but the last checked remote branch head differs. ${repository.remoteHeadCheckedAt ? `The remote head was checked ${relativeTime(repository.remoteHeadCheckedAt)}.` : "The remote head differs from the indexed revision."}`;
+    return `Indexed commit ${commit} on ${branch}, but the last checked remote branch head differs.${truncationNote} ${repository.remoteHeadCheckedAt ? `The remote head was checked ${relativeTime(repository.remoteHeadCheckedAt)}.` : "The remote head differs from the indexed revision."}`;
   }
   const remoteFreshness = repository.remoteHeadCheckedAt
     ? `The remote branch head was last checked ${relativeTime(repository.remoteHeadCheckedAt)} and matched the indexed revision.`
     : "Remote-head freshness is unknown because no remote head check is stored.";
   if (repository.graphAlignment === "matched") {
-    return `Indexed commit ${commit} on ${branch}. The stored graph and symbol index match that revision${repository.snapshotNodeCount === null ? "" : ` (${repository.snapshotNodeCount.toLocaleString()} graph nodes)`}. ${remoteFreshness}`;
+    return `Indexed commit ${commit} on ${branch}. The stored graph and symbol index match that revision${repository.snapshotNodeCount === null ? "" : ` (${repository.snapshotNodeCount.toLocaleString()} graph nodes)`}.${truncationNote} ${remoteFreshness}`;
   }
   if (repository.graphAlignment === "mismatched") {
     return `Indexed commit ${commit} on ${branch}. The live graph has ${repository.graphNodeCount.toLocaleString()} nodes and the revision snapshot has ${repository.snapshotNodeCount?.toLocaleString() ?? "an unknown count"}, so the graph does not match the indexed revision. ${remoteFreshness}`;
@@ -354,14 +368,6 @@ function RepositoryInspector({
   );
 }
 
-function apiErrorMessage(payload: unknown, fallback: string): string {
-  if (payload && typeof payload === "object" && "error" in payload) {
-    const error = payload.error;
-    if (error && typeof error === "object" && "message" in error && typeof error.message === "string") return error.message;
-  }
-  return fallback;
-}
-
 export function RepositoriesDashboard({
   user,
   workspaces,
@@ -387,6 +393,7 @@ export function RepositoriesDashboard({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [indexingRepositoryId, setIndexingRepositoryId] = useState<string | null>(null);
+  const [activeJobsByRepo, setActiveJobsByRepo] = useState<Record<string, { workspaceId: string; jobId: string }>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [pageMessage, setPageMessage] = useState<string | null>(null);
 
@@ -418,6 +425,51 @@ export function RepositoriesDashboard({
     const timeout = window.setTimeout(() => setPageMessage(null), 5000);
     return () => window.clearTimeout(timeout);
   }, [pageMessage]);
+
+  const hasActiveJobs = Object.keys(activeJobsByRepo).length > 0;
+  useEffect(() => {
+    if (!hasActiveJobs) return;
+    const entries = Object.entries(activeJobsByRepo);
+    const interval = window.setInterval(() => {
+      for (const [repoId, ref] of entries) {
+        void fetch(`/api/workspaces/${ref.workspaceId}/repositories/${repoId}/jobs/${ref.jobId}`, {
+          method: "GET",
+          cache: "no-store",
+        })
+          .then((res) => (res.ok ? res.json() : null))
+          .then((payload: { job?: { status?: string; lastError?: string | null } } | null) => {
+            const status = payload?.job?.status;
+            if (status && status !== "PENDING" && status !== "PROCESSING") {
+              setActiveJobsByRepo((current) => {
+                const next = { ...current };
+                delete next[repoId];
+                return next;
+              });
+              setRepoOverrides((current) => {
+                const next = { ...current };
+                delete next[repoId];
+                return next;
+              });
+              if (status === "FAILED" && payload?.job?.lastError) {
+                setActionError(payload.job.lastError);
+              }
+              router.refresh();
+            }
+          })
+          .catch(() => {});
+      }
+    }, 2000);
+    return () => window.clearInterval(interval);
+  }, [activeJobsByRepo, hasActiveJobs, router]);
+
+  const hasIndexingRepository = repositories.some((repository) => repository.indexingStatus === "INDEXING");
+  useEffect(() => {
+    if (!hasIndexingRepository) return;
+    const interval = window.setInterval(() => {
+      router.refresh();
+    }, 3000);
+    return () => window.clearInterval(interval);
+  }, [hasIndexingRepository, router]);
 
   const resolvedSelectedRepositoryId = useMemo(() => {
     if (selectedRepositoryId && repositories.some((repository) => repository.id === selectedRepositoryId)) {
@@ -451,7 +503,7 @@ export function RepositoriesDashboard({
   const notIndexedCount = repositories.filter((repository) => repository.indexingStatus === "PENDING").length;
   const indexedCount = repositories.filter((repository) => repository.indexedFileCount !== null).length;
   const canAddRepository = workspace ? can(workspace.role, "MANAGE_GITHUB_REPOSITORIES") : false;
-  const addRepositoryHref = canAddRepository && workspace ? `/workspaces/${workspace.id}#workspace-repositories` : "/workspaces";
+  const addRepositoryHref = canAddRepository && workspace ? `/dashboard/repositories/new?workspace=${encodeURIComponent(workspace.id)}` : "/workspaces";
   const sidebarRepos = repositories.map((repository) => ({ id: repository.id, fullName: repository.fullName }));
   const searchRepositories: DashboardSearchRepository[] = repositories.map((repository) => ({
     id: repository.id,
@@ -468,6 +520,9 @@ export function RepositoriesDashboard({
     : "/dashboard/architecture";
 
   async function startIndexing(repository: RepositoryOverviewItem) {
+    if (indexingRepositoryId === repository.id || activeJobsByRepo[repository.id]) {
+      return;
+    }
     setActionError(null);
     setPageMessage(null);
     setIndexingRepositoryId(repository.id);
@@ -475,27 +530,49 @@ export function RepositoriesDashboard({
       const response = await fetch(`/api/workspaces/${repository.workspaceId}/repositories/${repository.id}/index`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ref: repository.branch ?? repository.defaultBranch }),
+        body: JSON.stringify({}),
       });
-      const payload = await response.json() as {
-        indexing?: {
-          status: "INDEXED" | "UNCHANGED";
-          revision: { commitSha: string; branch: string | null; indexedAt: string | null; indexingStatus: "PENDING" | "INDEXING" | "READY" | "FAILED" };
-          snapshot: { nodeCount: number } | null;
-          discoveredFileCount: number;
-        };
-      };
-      if (!response.ok || !payload.indexing) {
-        setActionError(apiErrorMessage(payload, "Unable to index this repository."));
+      const rawPayload = await response.json().catch(() => null);
+      const parsed = parseIndexEndpointResponse(response.ok, rawPayload, "Unable to index this repository.");
+      if (parsed.kind === "error") {
+        setActionError(parsed.message);
         return;
       }
-      const result = payload.indexing;
+
+      if (parsed.kind === "job") {
+        const nowIso = new Date().toISOString();
+        setRepoOverrides((current) => ({
+          ...current,
+          [repository.id]: {
+            ...repository,
+            indexingStatus: "INDEXING",
+            indexingError: null,
+            updatedAt: nowIso,
+            activityAt: nowIso,
+          },
+        }));
+        setActiveJobsByRepo((current) => ({
+          ...current,
+          [repository.id]: { workspaceId: repository.workspaceId, jobId: parsed.job.id },
+        }));
+        setPageMessage(
+          parsed.deduplicated
+            ? `Ingestion is already queued for ${repository.fullName}.`
+            : `Queued ingestion for ${repository.fullName}.`,
+        );
+        router.refresh();
+        return;
+      }
+
+      const result = parsed.indexing;
       const indexedAt = result.revision.indexedAt ?? new Date().toISOString();
       setRepoOverrides((current) => ({
         ...current,
         [repository.id]: {
           ...repository,
           indexingStatus: "READY",
+          indexingError: null,
+          indexTruncated: Boolean(result.truncated),
           branch: result.revision.branch,
           commit: result.revision.commitSha,
           indexedFileCount: result.discoveredFileCount,
@@ -509,7 +586,11 @@ export function RepositoriesDashboard({
           activityAt: indexedAt,
         },
       }));
-      setPageMessage(result.status === "UNCHANGED" ? `Index is already current at ${result.revision.commitSha.slice(0, 7)}.` : `Indexed ${result.discoveredFileCount.toLocaleString()} files in ${repository.fullName}.`);
+      setPageMessage(
+        result.status === "UNCHANGED"
+          ? `Index is already current at ${result.revision.commitSha.slice(0, 7)}.`
+          : `Indexed ${result.discoveredFileCount.toLocaleString()} files${result.truncated ? " (truncated at file limit)" : ""} in ${repository.fullName}.`,
+      );
       router.refresh();
     } catch {
       setActionError("Network error while indexing this repository. Try again.");
@@ -523,7 +604,7 @@ export function RepositoriesDashboard({
       return [{ id: `indexing-${repository.id}`, title: "Indexing in progress", detail: `${repository.fullName} is indexing. Completion percentage is not recorded.`, time: relativeTime(repository.activityAt), kind: "indexing" as const }];
     }
     if (repository.indexingStatus === "FAILED") {
-      return [{ id: `failed-${repository.id}`, title: "Index failed", detail: repository.revisionErrorMessage ?? `${repository.fullName} could not be indexed.`, time: relativeTime(repository.activityAt), kind: "indexing" as const }];
+      return [{ id: `failed-${repository.id}`, title: "Index failed", detail: repository.indexingError ?? repository.revisionErrorMessage ?? `${repository.fullName} could not be indexed.`, time: relativeTime(repository.activityAt), kind: "indexing" as const }];
     }
     if (repository.isOutOfDate) {
       return [{ id: `stale-${repository.id}`, title: "Repository out of date", detail: `${repository.fullName} has a checked remote branch head that differs from the indexed commit.`, time: relativeTime(repository.activityAt), kind: "change" as const }];
@@ -599,7 +680,7 @@ export function RepositoriesDashboard({
             <section className="min-w-0" aria-label="Repository collection">
               <RepositoryToolbar query={query} onQueryChange={setQuery} filter={filter} onFilterChange={setFilter} sort={sort} onSortChange={setSort} />
               <div className="mt-5 overflow-hidden rounded-2xl border border-[#e5e3ee] bg-white shadow-[0_1px_2px_rgba(20,19,31,0.04)]">
-                {sortedRepositories.length ? sortedRepositories.map((repository) => <RepositoryRow key={repository.id} repository={repository} selected={selectedRepository?.id === repository.id} busy={indexingRepositoryId === repository.id} onSelect={() => { setSelectedRepositoryId(repository.id); setActionError(null); }} />) : (
+                {sortedRepositories.length ? sortedRepositories.map((repository) => <RepositoryRow key={repository.id} repository={repository} selected={selectedRepository?.id === repository.id} busy={indexingRepositoryId === repository.id} />) : (
                   <div className="px-6 py-14 text-center">
                     <GitFork aria-hidden="true" className="mx-auto h-6 w-6 text-[#85849a]" />
                     <p className="mt-3 text-sm font-semibold text-[#242431]">{repositories.length ? "No repositories match these filters" : "No repositories in this workspace yet"}</p>

@@ -11,6 +11,7 @@ import {
   isBuiltInIndexExcludedPath,
   isSecretLookingFilePath,
 } from "@/lib/indexing/file-exclusions";
+import { throwIfAborted } from "@/lib/services/errors";
 
 export type SupportedSourceLanguage = "typescript" | "javascript";
 
@@ -33,13 +34,37 @@ export interface SkippedSourceFile {
     | "too_large"
     | "binary_file"
     | "max_files_reached"
+    | "max_entries_reached"
+    | "max_depth_reached"
+    | "total_bytes_limit_reached"
     | "unreadable";
+}
+
+export type SourceDiscoveryTruncationReason =
+  | "max_files_reached"
+  | "max_entries_reached"
+  | "max_depth_reached"
+  | "max_total_bytes_reached";
+
+export interface SourceDiscoveryProgress {
+  readonly discoveredFiles: number;
+  readonly skippedFiles: number;
+  readonly totalBytes: number;
+}
+
+export interface SourceDiscoveryRuntimeOptions {
+  readonly signal?: AbortSignal;
+  readonly onProgress?: (progress: SourceDiscoveryProgress) => void;
 }
 
 export interface SourceDiscoveryResult {
   readonly files: readonly DiscoveredSourceFile[];
   readonly skippedFiles: readonly SkippedSourceFile[];
   readonly truncated: boolean;
+  readonly truncationReason: SourceDiscoveryTruncationReason | null;
+  readonly totalBytes: number;
+  readonly skippedFileCount: number;
+  readonly skippedFilesOmittedCount: number;
 }
 
 const EXTENSION_TO_LANGUAGE: Readonly<Record<string, SupportedSourceLanguage>> = {
@@ -89,37 +114,66 @@ function countLines(content: string): number {
 export async function discoverSourceFiles(
   checkoutDir: string,
   rawOptions: Partial<SourceDiscoveryOptions> = {},
+  runtimeOptions: SourceDiscoveryRuntimeOptions = {},
 ): Promise<SourceDiscoveryResult> {
+  const signal = runtimeOptions.signal;
+  throwIfAborted(signal, "Source discovery was cancelled.");
+
   const options = sourceDiscoveryOptionsSchema.parse(rawOptions);
   const rootRealPath = await fs.realpath(checkoutDir);
   const workspaceExclusions = createWorkspaceExclusionMatcher(options.exclusionPatterns);
 
   const files: DiscoveredSourceFile[] = [];
   const skippedFiles: SkippedSourceFile[] = [];
+  let skippedFileCount = 0;
+  let skippedFilesOmittedCount = 0;
+  function recordSkipped(skipped: SkippedSourceFile): void {
+    skippedFileCount += 1;
+    if (skippedFiles.length < 1_000) skippedFiles.push(skipped);
+    else skippedFilesOmittedCount += 1;
+  }
   let truncated = false;
+  let truncationReason: SourceDiscoveryTruncationReason | null = null;
+  let totalBytes = 0;
+  let entriesVisited = 0;
 
-  async function walk(currentDir: string): Promise<void> {
-    if (files.length >= options.maxFiles) {
+  async function walk(currentDir: string, depth: number): Promise<void> {
+    throwIfAborted(signal, "Source discovery was cancelled.");
+    if (truncated) {
+      return;
+    }
+    if (depth > options.maxDepth) {
       truncated = true;
+      truncationReason = "max_depth_reached";
+      recordSkipped({ relativePath: toPosixRelativePath(rootRealPath, currentDir) || ".", reason: "max_depth_reached" });
       return;
     }
 
-    let entries;
+    const entries: import("node:fs").Dirent[] = [];
+    let hitEntryLimit = false;
     try {
-      entries = await fs.readdir(currentDir, { withFileTypes: true });
+      const directory = await fs.opendir(currentDir);
+      for await (const entry of directory) {
+        if (entriesVisited >= options.maxEntries) {
+          hitEntryLimit = true;
+          break;
+        }
+        entriesVisited += 1;
+        entries.push(entry);
+      }
     } catch {
-      skippedFiles.push({
+      recordSkipped({
         relativePath: toPosixRelativePath(rootRealPath, currentDir) || ".",
         reason: "unreadable",
       });
       return;
     }
 
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
     for (const entry of entries) {
-      if (files.length >= options.maxFiles) {
-        truncated = true;
+      throwIfAborted(signal, "Source discovery was cancelled.");
+      if (truncated) {
         return;
       }
 
@@ -133,7 +187,7 @@ export async function discoverSourceFiles(
       }
 
       if (entry.isSymbolicLink()) {
-        skippedFiles.push({ relativePath: relPath, reason: "symlink" });
+        recordSkipped({ relativePath: relPath, reason: "symlink" });
         continue;
       }
 
@@ -146,16 +200,16 @@ export async function discoverSourceFiles(
         try {
           dirRealPath = await fs.realpath(fullPath);
         } catch {
-          skippedFiles.push({ relativePath: relPath, reason: "unreadable" });
+          recordSkipped({ relativePath: relPath, reason: "unreadable" });
           continue;
         }
 
         if (!isInsideRoot(rootRealPath, dirRealPath)) {
-          skippedFiles.push({ relativePath: relPath, reason: "path_escape" });
+          recordSkipped({ relativePath: relPath, reason: "path_escape" });
           continue;
         }
 
-        await walk(dirRealPath);
+        await walk(dirRealPath, depth + 1);
         continue;
       }
 
@@ -170,11 +224,21 @@ export async function discoverSourceFiles(
       const ext = path.extname(entry.name).toLowerCase();
       const language = EXTENSION_TO_LANGUAGE[ext];
       if (!language) {
-        skippedFiles.push({
+        recordSkipped({
           relativePath: relPath,
           reason: "unsupported_extension",
         });
         continue;
+      }
+
+      if (files.length >= options.maxFiles) {
+        truncated = true;
+        truncationReason = "max_files_reached";
+        recordSkipped({
+          relativePath: relPath,
+          reason: "max_files_reached",
+        });
+        return;
       }
 
       let fileRealPath: string;
@@ -182,35 +246,46 @@ export async function discoverSourceFiles(
       try {
         fileRealPath = await fs.realpath(fullPath);
         if (!isInsideRoot(rootRealPath, fileRealPath)) {
-          skippedFiles.push({ relativePath: relPath, reason: "path_escape" });
+          recordSkipped({ relativePath: relPath, reason: "path_escape" });
           continue;
         }
         stats = await fs.stat(fileRealPath);
       } catch {
-        skippedFiles.push({ relativePath: relPath, reason: "unreadable" });
+        recordSkipped({ relativePath: relPath, reason: "unreadable" });
         continue;
       }
 
       if (stats.size > options.maxFileSizeBytes) {
-        skippedFiles.push({ relativePath: relPath, reason: "too_large" });
+        recordSkipped({ relativePath: relPath, reason: "too_large" });
         continue;
+      }
+
+      if (totalBytes + stats.size > options.maxTotalBytes) {
+        truncated = true;
+        truncationReason = "max_total_bytes_reached";
+        recordSkipped({
+          relativePath: relPath,
+          reason: "total_bytes_limit_reached",
+        });
+        return;
       }
 
       let buffer: Buffer;
       try {
         buffer = await fs.readFile(fileRealPath);
       } catch {
-        skippedFiles.push({ relativePath: relPath, reason: "unreadable" });
+        recordSkipped({ relativePath: relPath, reason: "unreadable" });
         continue;
       }
 
       if (isBinaryBuffer(buffer)) {
-        skippedFiles.push({ relativePath: relPath, reason: "binary_file" });
+        recordSkipped({ relativePath: relPath, reason: "binary_file" });
         continue;
       }
 
       const content = buffer.toString("utf8");
       const contentHash = createHash("sha256").update(buffer).digest("hex");
+      totalBytes += stats.size;
 
       files.push({
         relativePath: relPath,
@@ -221,14 +296,36 @@ export async function discoverSourceFiles(
         contentHash,
         content,
       });
+
+      if (files.length % 25 === 0) {
+        runtimeOptions.onProgress?.({
+          discoveredFiles: files.length,
+          skippedFiles: skippedFileCount,
+          totalBytes,
+        });
+      }
+    }
+    if (hitEntryLimit && !truncated) {
+      truncated = true;
+      truncationReason = "max_entries_reached";
     }
   }
 
-  await walk(rootRealPath);
+  await walk(rootRealPath, 0);
+
+  runtimeOptions.onProgress?.({
+    discoveredFiles: files.length,
+    skippedFiles: skippedFileCount,
+    totalBytes,
+  });
 
   return {
     files,
     skippedFiles,
     truncated,
+    truncationReason,
+    totalBytes,
+    skippedFileCount,
+    skippedFilesOmittedCount,
   };
 }

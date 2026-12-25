@@ -15,8 +15,9 @@ import type {
   RepositoryVisibility,
   WorkspaceRole,
 } from "../src/generated/prisma/client";
+import type { ParsedRepositorySnapshot } from "../src/lib/parsing/graph-types";
 import { LocalFilesystemSnapshotStore } from "../src/lib/indexing/snapshot-store";
-import { ServiceError } from "../src/lib/services/errors";
+import { IngestionCancelledError, ServiceError } from "../src/lib/services/errors";
 import {
   indexWorkspaceRepository,
   listRepositoryRevisions,
@@ -57,6 +58,7 @@ interface DbState {
     name: string;
     fullName: string;
     defaultBranch: string;
+    trackedBranchOverride?: string | null;
     visibility: RepositoryVisibility;
     indexingStatus: IndexingStatus;
     indexingHeartbeatAt: Date | null;
@@ -791,6 +793,7 @@ describe("indexing-service", () => {
           {
             db: rollbackDb.db,
             snapshotStore,
+            checkoutSource: { type: "local", localPath: "/tmp/unused" },
             checkoutAndParse: emptyParsed,
           },
         ),
@@ -819,6 +822,7 @@ describe("indexing-service", () => {
           {
             db: postCommitDb.db,
             snapshotStore,
+            checkoutSource: { type: "local", localPath: "/tmp/unused" },
             checkoutAndParse: emptyParsed,
           },
         ),
@@ -999,5 +1003,460 @@ describe("indexing-service", () => {
       { db },
     );
     assert.equal(adminRec.indexingStatus, "FAILED");
+  });
+
+  it("re-reads GitHub repository by externalId before indexing, rejects non-public, and updates identity", async () => {
+    const snapDir = await fs.mkdtemp(path.join(os.tmpdir(), "repotapestry-snap-gh-"));
+    const now = new Date();
+    const { db, state } = createInMemoryIndexingDb({
+      members: [{ id: "m1", workspaceId: "ws_1", userId: "owner_1", role: "OWNER" }],
+      repositories: [{
+        id: "repo_gh",
+        workspaceId: "ws_1",
+        provider: "GITHUB",
+        externalId: "4242",
+        owner: "old-org",
+        name: "old-name",
+        fullName: "old-org/old-name",
+        defaultBranch: "master",
+        visibility: "PUBLIC",
+        indexingStatus: "PENDING",
+        indexingHeartbeatAt: null,
+        currentRevisionId: null,
+        lastIndexedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      }],
+    });
+
+    await assert.rejects(
+      () =>
+        indexWorkspaceRepository(
+          "owner_1",
+          "ws_1",
+          "repo_gh",
+          {},
+          {
+            db,
+            snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+            getAccessToken: async () => "gho_token",
+            githubClient: {
+              listAccessibleRepositories: async () => { throw new Error("unused"); },
+              getRepositoryByFullName: async () => { throw new Error("should use externalId"); },
+              getRepositoryById: async (_token, externalId) => {
+                assert.equal(externalId, "4242");
+                return {
+                  externalId: "4242",
+                  owner: "old-org",
+                  name: "old-name",
+                  fullName: "old-org/old-name",
+                  description: null,
+                  visibility: "INTERNAL",
+                  defaultBranch: "main",
+                  url: "https://github.com/old-org/old-name",
+                };
+              },
+            },
+          },
+        ),
+      (err: unknown) => err instanceof ServiceError && err.statusCode === 403,
+    );
+
+    const parsed: ParsedRepositorySnapshot = {
+      metadata: {
+        commitSha: "abcdef1234567890abcdef1234567890abcdef12",
+        branch: "main",
+        requestedRef: "main",
+        isDetachedHead: false,
+        rootDir: "/tmp/unused",
+        message: "init",
+        authorName: "Test",
+        authorEmail: "test@example.test",
+        committedAt: now,
+      },
+      graph: {
+        nodes: [{
+          externalKey: "file:src/index.ts",
+          kind: "FILE",
+          name: "index.ts",
+          qualifiedName: "src/index.ts",
+          filePath: "src/index.ts",
+          language: "typescript",
+          startLine: 1,
+          endLine: 1,
+          startColumn: 0,
+          endColumn: 0,
+          signature: null,
+          contentHash: null,
+          metadata: null,
+        }],
+        edges: [],
+        stats: { nodeCount: 1, edgeCount: 0, deduplicatedNodeCount: 0, deduplicatedEdgeCount: 0, droppedDanglingEdgeCount: 0 },
+      },
+      diagnostics: [],
+      discoveredFileCount: 1,
+      skippedFiles: [],
+      truncated: false,
+      searchFiles: [],
+    };
+    const res = await indexWorkspaceRepository(
+      "owner_1",
+      "ws_1",
+      "repo_gh",
+      {},
+      {
+        db,
+        snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+        getAccessToken: async () => "gho_token",
+        githubClient: {
+          listAccessibleRepositories: async () => { throw new Error("unused"); },
+          getRepositoryByFullName: async () => { throw new Error("should use externalId"); },
+          getRepositoryById: async () => ({
+            externalId: "4242",
+            owner: "new-org",
+            name: "new-name",
+            fullName: "new-org/new-name",
+            description: null,
+            visibility: "PUBLIC",
+            defaultBranch: "main",
+            url: "https://github.com/new-org/new-name",
+          }),
+        },
+        checkoutAndParse: async (source) => {
+          assert.equal(source.type, "github");
+          if (source.type === "github") {
+            assert.equal(source.owner, "new-org");
+            assert.equal(source.name, "new-name");
+          }
+          return parsed;
+        },
+      },
+    );
+    assert.equal(res.status, "INDEXED");
+    assert.equal(state.repositories[0]?.indexingStatus, "READY");
+  });
+
+  it("marks repository FAILED with a safe reason when 0 TypeScript/JavaScript files exist and surfaces truncated flag", async () => {
+    const snapDir = await fs.mkdtemp(path.join(os.tmpdir(), "repotapestry-snap-empty-"));
+    const now = new Date();
+    const { db, state } = createInMemoryIndexingDb({
+      members: [{ id: "m1", workspaceId: "ws_1", userId: "owner_1", role: "OWNER" }],
+      repositories: [{
+        id: "repo_empty",
+        workspaceId: "ws_1",
+        provider: "GITHUB",
+        externalId: "100",
+        owner: "acme",
+        name: "docs-only",
+        fullName: "acme/docs-only",
+        defaultBranch: "main",
+        visibility: "PUBLIC",
+        indexingStatus: "PENDING",
+        indexingHeartbeatAt: null,
+        currentRevisionId: null,
+        lastIndexedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      }],
+    });
+
+    const emptyParsed: ParsedRepositorySnapshot = {
+      metadata: {
+        commitSha: "1111111111111111111111111111111111111111",
+        branch: "main",
+        requestedRef: "main",
+        isDetachedHead: false,
+        rootDir: "/tmp/unused",
+        message: "docs",
+        authorName: "Test",
+        authorEmail: "test@example.test",
+        committedAt: now,
+      },
+      graph: {
+        nodes: [],
+        edges: [],
+        stats: { nodeCount: 0, edgeCount: 0, deduplicatedNodeCount: 0, deduplicatedEdgeCount: 0, droppedDanglingEdgeCount: 0 },
+      },
+      diagnostics: [],
+      discoveredFileCount: 0,
+      skippedFiles: [],
+      truncated: false,
+      searchFiles: [],
+    };
+    await assert.rejects(
+      () =>
+        indexWorkspaceRepository(
+          "owner_1",
+          "ws_1",
+          "repo_empty",
+          {},
+          {
+            db,
+            snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+            checkoutSource: { type: "local", localPath: "/tmp/unused" },
+            checkoutAndParse: async () => emptyParsed,
+          },
+        ),
+      (err: unknown) => err instanceof ServiceError && err.statusCode === 422,
+    );
+    assert.equal(state.repositories[0]?.indexingStatus, "FAILED");
+    assert.match(String((state.repositories[0] as { indexingError?: string }).indexingError), /No TypeScript or JavaScript files/);
+
+    const truncatedParsed: ParsedRepositorySnapshot = {
+      metadata: {
+        commitSha: "2222222222222222222222222222222222222222",
+        branch: "main",
+        requestedRef: "main",
+        isDetachedHead: false,
+        rootDir: "/tmp/unused",
+        message: "big repo",
+        authorName: "Test",
+        authorEmail: "test@example.test",
+        committedAt: now,
+      },
+      graph: {
+        nodes: [{
+          externalKey: "file:src/app.ts",
+          kind: "FILE",
+          name: "app.ts",
+          qualifiedName: "src/app.ts",
+          filePath: "src/app.ts",
+          language: "typescript",
+          startLine: 1,
+          endLine: 1,
+          startColumn: 0,
+          endColumn: 0,
+          signature: null,
+          contentHash: null,
+          metadata: null,
+        }],
+        edges: [],
+        stats: { nodeCount: 1, edgeCount: 0, deduplicatedNodeCount: 0, deduplicatedEdgeCount: 0, droppedDanglingEdgeCount: 0 },
+      },
+      diagnostics: [],
+      discoveredFileCount: 1,
+      skippedFiles: [],
+      truncated: true,
+      searchFiles: [],
+    };
+    const truncatedRes = await indexWorkspaceRepository(
+      "owner_1",
+      "ws_1",
+      "repo_empty",
+      {},
+      {
+        db,
+        snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+        checkoutSource: { type: "local", localPath: "/tmp/unused" },
+        checkoutAndParse: async () => truncatedParsed,
+      },
+    );
+    assert.equal(truncatedRes.truncated, true);
+    assert.equal(state.repositories[0]?.indexingStatus, "READY");
+
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      () =>
+        indexWorkspaceRepository(
+          "owner_1",
+          "ws_1",
+          "repo_empty",
+          {},
+          {
+            db,
+            snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+            checkoutSource: { type: "local", localPath: "/tmp/unused" },
+            signal: controller.signal,
+            checkoutAndParse: async () => truncatedParsed,
+          },
+        ),
+      (err: unknown) => err instanceof IngestionCancelledError,
+    );
+    assert.equal(state.repositories[0]?.indexingStatus, "READY");
+    assert.equal(state.repositories[0]?.indexingHeartbeatAt, null);
+  });
+
+  it("uses verified GitHub owner/name even when checkoutSource carries stale DB values, and respects trackedBranchOverride precedence", async () => {
+    const snapDir = await fs.mkdtemp(path.join(os.tmpdir(), "repotapestry-rename-"));
+    try {
+      const now = new Date("2026-12-23T00:00:00.000Z");
+      const { db } = createInMemoryIndexingDb({
+        members: [
+          { id: "m1", workspaceId: "ws_1", userId: "owner_1", role: "OWNER" },
+          { id: "m2", workspaceId: "ws_1", userId: "sync_1", role: "ADMIN" },
+        ],
+        repositories: [{
+          id: "repo_renamed",
+          workspaceId: "ws_1",
+          provider: "GITHUB",
+          externalId: "4242",
+          owner: "old-org",
+          name: "old-name",
+          fullName: "old-org/old-name",
+          defaultBranch: "master",
+          trackedBranchOverride: "release",
+          visibility: "PUBLIC",
+          indexingStatus: "PENDING",
+          indexingHeartbeatAt: null,
+          currentRevisionId: null,
+          lastIndexedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        }],
+      });
+
+      const capturedCheckouts: Array<{ owner: string; name: string; userId?: string | null; ref?: string }> = [];
+      const mockGitHubClient = {
+        listAccessibleRepositories: async () => { throw new Error("unused"); },
+        getRepositoryByFullName: async () => { throw new Error("should use externalId"); },
+        getRepositoryById: async () => ({
+          externalId: "4242",
+          owner: "new-org",
+          name: "new-name",
+          fullName: "new-org/new-name",
+          description: null,
+          visibility: "PUBLIC" as const,
+          defaultBranch: "main",
+          url: "https://github.com/new-org/new-name",
+        }),
+      };
+
+      const makeParsed = (sha: string): ParsedRepositorySnapshot => ({
+        metadata: {
+          commitSha: sha,
+          branch: "release",
+          requestedRef: "release",
+          isDetachedHead: false,
+          rootDir: "/tmp/unused",
+          message: "ok",
+          authorName: "Dev",
+          authorEmail: "dev@example.com",
+          committedAt: now,
+        },
+        graph: {
+          nodes: [{
+            externalKey: "src/app.ts",
+            kind: "FILE",
+            name: "app.ts",
+            qualifiedName: "src/app.ts",
+            filePath: "src/app.ts",
+            language: "typescript",
+            startLine: 1,
+            endLine: 1,
+            startColumn: 0,
+            endColumn: 0,
+            signature: null,
+            contentHash: null,
+            metadata: null,
+          }],
+          edges: [],
+          stats: { nodeCount: 1, edgeCount: 0, deduplicatedNodeCount: 0, deduplicatedEdgeCount: 0, droppedDanglingEdgeCount: 0 },
+        },
+        diagnostics: [],
+        discoveredFileCount: 1,
+        skippedFiles: [],
+        truncated: false,
+        searchFiles: [],
+      });
+
+      // 1. No explicit ref + trackedBranchOverride ("release") + stale checkoutSource ("old-org/old-name")
+      await indexWorkspaceRepository("owner_1", "ws_1", "repo_renamed", {}, {
+        db,
+        snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+        getAccessToken: async () => "gho_token",
+        githubClient: mockGitHubClient,
+        checkoutSource: { type: "github", owner: "old-org", name: "old-name", userId: "sync_1" },
+        checkoutAndParse: async (source, opts) => {
+          assert.equal(source.type, "github");
+          capturedCheckouts.push({ owner: source.owner, name: source.name, userId: source.userId, ref: opts?.checkout?.ref });
+          return makeParsed("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        },
+      });
+      assert.deepEqual(capturedCheckouts[0], {
+        owner: "new-org",
+        name: "new-name",
+        userId: "sync_1",
+        ref: "release",
+      });
+
+      // 2. Explicit ref ("hotfix") overrides trackedBranchOverride ("release")
+      await indexWorkspaceRepository("owner_1", "ws_1", "repo_renamed", { ref: "hotfix" }, {
+        db,
+        snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+        getAccessToken: async () => "gho_token",
+        githubClient: mockGitHubClient,
+        checkoutSource: { type: "github", owner: "old-org", name: "old-name", userId: "sync_1" },
+        checkoutAndParse: async (source, opts) => {
+          assert.equal(source.type, "github");
+          capturedCheckouts.push({ owner: source.owner, name: source.name, userId: source.userId, ref: opts?.checkout?.ref });
+          return makeParsed("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        },
+      });
+      assert.equal(capturedCheckouts[1]?.ref, "hotfix");
+
+      // 3. No explicit ref + no trackedBranchOverride -> uses verified GitHub defaultBranch ("main")
+      const { db: dbNoOverride } = createInMemoryIndexingDb({
+        members: [{ id: "m1", workspaceId: "ws_1", userId: "owner_1", role: "OWNER" }],
+        repositories: [{
+          id: "repo_default",
+          workspaceId: "ws_1",
+          provider: "GITHUB",
+          externalId: "4242",
+          owner: "old-org",
+          name: "old-name",
+          fullName: "old-org/old-name",
+          defaultBranch: "master",
+          trackedBranchOverride: null,
+          visibility: "PUBLIC",
+          indexingStatus: "PENDING",
+          indexingHeartbeatAt: null,
+          currentRevisionId: null,
+          lastIndexedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        }],
+      });
+      await indexWorkspaceRepository("owner_1", "ws_1", "repo_default", {}, {
+        db: dbNoOverride,
+        snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+        getAccessToken: async () => "gho_token",
+        githubClient: mockGitHubClient,
+        checkoutAndParse: async (source, opts) => {
+          assert.equal(source.type, "github");
+          capturedCheckouts.push({ owner: source.owner, name: source.name, userId: source.userId, ref: opts?.checkout?.ref });
+          return makeParsed("cccccccccccccccccccccccccccccccccccccccc");
+        },
+      });
+      assert.equal(capturedCheckouts[2]?.ref, "main");
+
+      // 4. Verify PERSISTING stage is emitted and skippedFileCount + truncationReason are preserved
+      const emittedStages: string[] = [];
+      const resWithTruncation = await indexWorkspaceRepository("owner_1", "ws_1", "repo_default", { ref: "feat-trunc" }, {
+        db: dbNoOverride,
+        snapshotStore: new LocalFilesystemSnapshotStore(snapDir),
+        getAccessToken: async () => "gho_token",
+        githubClient: mockGitHubClient,
+        onProgress: (progress) => {
+          emittedStages.push(progress.stage);
+        },
+        checkoutAndParse: async () => ({
+          ...makeParsed("dddddddddddddddddddddddddddddddddddddddd"),
+          discoveredFileCount: 3,
+          skippedFiles: [
+            { relativePath: "a.png", reason: "binary_file" },
+            { relativePath: "big.ts", reason: "too_large" },
+          ],
+          truncated: true,
+          truncationReason: "max_total_bytes_reached",
+        }),
+      });
+      assert.ok(emittedStages.includes("persisting"));
+      assert.equal(resWithTruncation.skippedFileCount, 2);
+      assert.equal(resWithTruncation.truncationReason, "max_total_bytes_reached");
+      assert.equal(resWithTruncation.truncated, true);
+    } finally {
+      await fs.rm(snapDir, { recursive: true, force: true });
+    }
   });
 });

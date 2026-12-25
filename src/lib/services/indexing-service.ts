@@ -19,9 +19,19 @@ import type {
   ParsedGraphNode,
   ParsedRepositorySnapshot,
 } from "@/lib/parsing/graph-types";
+import type { SourceDiscoveryTruncationReason } from "@/lib/parsing/source-discovery-service";
 import { buildModuleArchitectureGraph } from "@/lib/architecture/module-classifier";
-import { checkoutAndParseRepository } from "@/lib/parsing/repository-parse-service";
-import { ServiceError } from "@/lib/services/errors";
+import {
+  checkoutAndParseRepository,
+  type CheckoutAndParseOptions,
+} from "@/lib/parsing/repository-parse-service";
+import {
+  defaultGitHubClient,
+  type GitHubClient,
+  type NormalizedGitHubRepository,
+} from "@/lib/integrations/github-client";
+import { getGitHubAccessTokenForUser } from "@/lib/services/github-integration-service";
+import { isCancellationError, ServiceError, throwIfAborted } from "@/lib/services/errors";
 import { lockWorkspaceForMutation, requireWorkspaceMembership } from "@/lib/services/workspace-service";
 import type { GitCheckoutSource } from "@/lib/validation/git-checkout";
 import {
@@ -69,7 +79,10 @@ export interface IndexRepositoryResult {
     readonly checksum: string | null;
   } | null;
   readonly discoveredFileCount: number;
+  readonly skippedFileCount?: number;
   readonly diagnosticCount: number;
+  readonly truncated: boolean;
+  readonly truncationReason?: SourceDiscoveryTruncationReason | null;
 }
 
 export interface RecoverIndexingLockResult {
@@ -123,6 +136,8 @@ export interface IndexingServiceDeps {
   readonly snapshotStore?: SnapshotStore;
   readonly checkoutAndParse?: typeof checkoutAndParseRepository;
   readonly checkoutSource?: GitCheckoutSource;
+  readonly getAccessToken?: (userId: string) => Promise<string>;
+  readonly githubClient?: GitHubClient;
   readonly heartbeatIntervalMs?: number;
   readonly indexingSettings?: {
     readonly skipBuiltIns: boolean;
@@ -130,6 +145,15 @@ export interface IndexingServiceDeps {
   };
   /** Rebuild a READY current revision after workspace indexing settings change. */
   readonly forceReindex?: boolean;
+  readonly signal?: AbortSignal;
+  readonly onProgress?: CheckoutAndParseOptions["onProgress"];
+}
+
+function safeIndexingErrorMessage(error: unknown): string {
+  if (error instanceof ServiceError) {
+    return error.message.slice(0, 300);
+  }
+  return "Repository indexing failed. Check repository access and try again.";
 }
 
 async function authorizeIndexWrite(
@@ -137,21 +161,26 @@ async function authorizeIndexWrite(
   actorUserId: string,
   workspaceId: string,
   repositoryId: string,
-  syncUserId: string,
+  syncUserId: string | null,
 ) {
   await lockWorkspaceForMutation(tx, workspaceId);
   await requireWorkspaceMembership(tx, actorUserId, workspaceId, "INDEX_REPOSITORIES");
-  const syncMembership = await tx.workspaceMember.findUnique({
-    where: { workspaceId_userId: { workspaceId, userId: syncUserId } },
-    select: { id: true },
-  });
-  if (!syncMembership) {
-    throw new ServiceError("FORBIDDEN", 403, "The assigned GitHub account is no longer a workspace member.");
+  if (syncUserId) {
+    const syncMembership = await tx.workspaceMember.findUnique({
+      where: { workspaceId_userId: { workspaceId, userId: syncUserId } },
+      select: { id: true },
+    });
+    if (!syncMembership) {
+      throw new ServiceError("FORBIDDEN", 403, "The assigned GitHub account is no longer a workspace member.");
+    }
   }
   const currentRepository = await tx.repository.findUnique({
     where: { id_workspaceId: { id: repositoryId, workspaceId } },
   });
   if (!currentRepository) throw new ServiceError("NOT_FOUND", 404, "Repository not found.");
+  if (!syncUserId && currentRepository.visibility !== "PUBLIC") {
+    throw new ServiceError("FORBIDDEN", 403, "A connected GitHub workspace member is required to index a private repository.");
+  }
   return currentRepository;
 }
 
@@ -350,23 +379,82 @@ export async function indexWorkspaceRepository(
         select: { skipBuiltIns: true, exclusionPatterns: true },
       })
     : null);
-  const repositoryBranch = repository.trackedBranchOverride ?? repository.defaultBranch;
   const effective = resolveEffectiveIndexingSettings(
     { skipBuiltIns: workspaceSettings?.skipBuiltIns ?? true, exclusionPatterns: workspaceSettings?.exclusionPatterns ?? "", autoIndexOnNewCommit: true },
     { autoIndexOverride: repository.autoIndexOverride, exclusionPatternsOverride: repository.exclusionPatternsOverride },
   );
   const effectiveSkipBuiltIns = effective.skipBuiltIns;
   const effectivePatterns = effective.exclusionPatterns;
-  const designatedSyncUserId = deps.checkoutSource?.type === "github"
-    ? deps.checkoutSource.userId
-    : actorUserId;
+  const designatedSyncUserId: string | null = deps.checkoutSource?.type === "github"
+    ? (deps.checkoutSource.userId ?? null)
+    : deps.checkoutSource?.type === "local"
+      ? actorUserId
+      : (repository.syncUserId ?? actorUserId);
+
+  let resolvedAccessToken: string | null = null;
+  let verifiedRemoteRepo: NormalizedGitHubRepository | null = null;
+  if (deps.checkoutSource?.type !== "local" && (!deps.checkoutAndParse || deps.githubClient)) {
+    const getAccessToken = deps.getAccessToken ?? getGitHubAccessTokenForUser;
+    const githubClient = deps.githubClient ?? defaultGitHubClient;
+    if (designatedSyncUserId) {
+      try {
+        resolvedAccessToken = await getAccessToken(designatedSyncUserId);
+      } catch (error) {
+        if (
+          !(
+            error instanceof ServiceError &&
+            (error.statusCode === 400 || error.statusCode === 401) &&
+            repository.visibility === "PUBLIC"
+          )
+        ) {
+          throw error;
+        }
+      }
+    }
+    verifiedRemoteRepo = repository.externalId && /^\d+$/.test(repository.externalId)
+      ? await githubClient.getRepositoryById(resolvedAccessToken, repository.externalId)
+      : await githubClient.getRepositoryByFullName(resolvedAccessToken, repository.owner, repository.name);
+    if (verifiedRemoteRepo.visibility === "INTERNAL") {
+      throw new ServiceError(
+        "FORBIDDEN",
+        403,
+        "Internal GitHub repositories cannot be indexed.",
+      );
+    }
+    if (verifiedRemoteRepo.visibility === "PRIVATE" && resolvedAccessToken === null) {
+      throw new ServiceError(
+        "FORBIDDEN",
+        403,
+        "A connected GitHub account is required to index a private repository.",
+      );
+    }
+  }
+
+  const effectiveOwner = verifiedRemoteRepo?.owner ?? repository.owner;
+  const effectiveName = verifiedRemoteRepo?.name ?? repository.name;
+  const effectiveDefaultBranch = verifiedRemoteRepo?.defaultBranch ?? repository.defaultBranch;
+  const effectiveBranch = repository.trackedBranchOverride ?? effectiveDefaultBranch;
 
   const lockTimestamp = new Date();
   const lockResult = await db.$transaction(async (tx) => {
     const current = await authorizeIndexWrite(tx, actorUserId, workspaceId, repositoryId, designatedSyncUserId);
     const result = await tx.repository.updateMany({
       where: { id: repositoryId, workspaceId, indexingStatus: { not: "INDEXING" } },
-      data: { indexingStatus: "INDEXING", indexingHeartbeatAt: lockTimestamp },
+      data: {
+        indexingStatus: "INDEXING",
+        indexingHeartbeatAt: lockTimestamp,
+        indexingError: null,
+        ...(verifiedRemoteRepo
+          ? {
+              externalId: verifiedRemoteRepo.externalId,
+              owner: verifiedRemoteRepo.owner,
+              name: verifiedRemoteRepo.name,
+              fullName: `${verifiedRemoteRepo.owner}/${verifiedRemoteRepo.name}`.toLowerCase(),
+              defaultBranch: verifiedRemoteRepo.defaultBranch,
+              visibility: verifiedRemoteRepo.visibility,
+            }
+          : {}),
+      },
     });
     return { count: result.count, previousIndexingStatus: current.indexingStatus };
   });
@@ -403,19 +491,36 @@ export async function indexWorkspaceRepository(
   }
 
   try {
-    const source: GitCheckoutSource = deps.checkoutSource ?? {
-      type: "github",
-      owner: repository.owner,
-      name: repository.name,
-      userId: actorUserId,
-    };
+    const source: GitCheckoutSource =
+      deps.checkoutSource?.type === "local"
+        ? deps.checkoutSource
+        : {
+            type: "github",
+            owner: effectiveOwner,
+            name: effectiveName,
+            userId:
+              verifiedRemoteRepo && resolvedAccessToken === null
+                ? null
+                : designatedSyncUserId,
+          };
 
+    throwIfAborted(deps.signal, "Repository indexing was cancelled.");
     const parsed: ParsedRepositorySnapshot = await checkoutAndParse(source, {
       checkout: {
-        ref: input.ref ?? repositoryBranch,
+        ref: input.ref ?? effectiveBranch,
       },
       discovery: { skipBuiltIns: effectiveSkipBuiltIns, exclusionPatterns: effectivePatterns },
+      signal: deps.signal,
+      onProgress: deps.onProgress,
     });
+
+    if (parsed.discoveredFileCount === 0) {
+      throw new ServiceError(
+        "BAD_REQUEST",
+        422,
+        "No TypeScript or JavaScript files were found to index.",
+      );
+    }
 
     const existingRevision = await db.repositoryRevision.findUnique({
       where: {
@@ -445,11 +550,24 @@ export async function indexWorkspaceRepository(
       if (!deps.forceReindex) {
         await db.$transaction(async (tx) => {
           await authorizeIndexWrite(tx, actorUserId, workspaceId, repositoryId, designatedSyncUserId);
-          await tx.repository.update({ where: { id_workspaceId: { id: repositoryId, workspaceId } }, data: { indexingStatus: "READY", indexingHeartbeatAt: null, syncUserId: designatedSyncUserId } });
+          await tx.repository.update({ where: { id_workspaceId: { id: repositoryId, workspaceId } }, data: { indexingStatus: "READY", indexingHeartbeatAt: null, indexingError: null, syncUserId: designatedSyncUserId } });
         });
         lockAcquired = false;
 
         const latestSnapshot = existingRevision.graphSnapshots[0] ?? null;
+        const latestMetadata = latestSnapshot && "metadata" in latestSnapshot ? latestSnapshot.metadata : null;
+        const latestTruncated = Boolean(
+          latestMetadata && typeof latestMetadata === "object" && "truncated" in latestMetadata && latestMetadata.truncated === true,
+        );
+        const rawTruncationReason =
+          latestMetadata && typeof latestMetadata === "object" && "truncationReason" in latestMetadata
+            ? latestMetadata.truncationReason
+            : null;
+        const latestTruncationReason: SourceDiscoveryTruncationReason | null =
+          rawTruncationReason === "max_files_reached" || rawTruncationReason === "max_total_bytes_reached" ||
+          rawTruncationReason === "max_entries_reached" || rawTruncationReason === "max_depth_reached"
+            ? rawTruncationReason
+            : null;
         return {
           status: "UNCHANGED",
           repositoryId,
@@ -474,7 +592,10 @@ export async function indexWorkspaceRepository(
               }
             : null,
           discoveredFileCount: parsed.discoveredFileCount,
-          diagnosticCount: parsed.diagnostics.length,
+          skippedFileCount: parsed.skippedFileCount ?? parsed.skippedFiles.length,
+          diagnosticCount: parsed.diagnosticCount ?? parsed.diagnostics.length,
+          truncated: latestTruncated,
+          truncationReason: latestTruncationReason,
         };
       }
 
@@ -490,6 +611,9 @@ export async function indexWorkspaceRepository(
       existingDbEdges,
     );
     const diff = diffGraphs(previousGraph, parsed.graph);
+
+    throwIfAborted(deps.signal, "Repository indexing was cancelled.");
+    deps.onProgress?.({ stage: "persisting" });
 
     const indexedAt = new Date();
     const snapshotMeta = await snapshotStore.writeSnapshot({
@@ -557,8 +681,12 @@ export async function indexWorkspaceRepository(
           byteSize: BigInt(snapshotMeta.byteSize),
           metadata: {
             discoveredFileCount: parsed.discoveredFileCount,
-            diagnosticCount: parsed.diagnostics.length,
+            skippedFileCount: parsed.skippedFileCount ?? parsed.skippedFiles.length,
+            diagnosticCount: parsed.diagnosticCount ?? parsed.diagnostics.length,
             truncated: parsed.truncated,
+            truncationReason: parsed.truncationReason ?? null,
+            skippedFilesOmittedCount: parsed.skippedFilesOmittedCount ?? 0,
+            diagnosticsOmittedCount: parsed.diagnosticsOmittedCount ?? 0,
             moduleGraph: JSON.parse(JSON.stringify(moduleGraph)) as Prisma.InputJsonValue,
           },
         },
@@ -790,6 +918,7 @@ export async function indexWorkspaceRepository(
         data: {
           indexingStatus: "READY",
           indexingHeartbeatAt: null,
+          indexingError: null,
           currentRevisionId: readyRevision.id,
           lastIndexedAt: indexedAt,
           syncUserId: designatedSyncUserId,
@@ -833,7 +962,10 @@ export async function indexWorkspaceRepository(
         checksum: persisted.snapshot.checksum,
       },
       discoveredFileCount: parsed.discoveredFileCount,
-      diagnosticCount: parsed.diagnostics.length,
+      skippedFileCount: parsed.skippedFileCount ?? parsed.skippedFiles.length,
+      diagnosticCount: parsed.diagnosticCount ?? parsed.diagnostics.length,
+      truncated: parsed.truncated,
+      truncationReason: parsed.truncationReason ?? null,
     };
   } catch (error) {
     if (writtenSnapshotKey) {
@@ -845,12 +977,27 @@ export async function indexWorkspaceRepository(
     }
 
     if (lockAcquired) {
-      const targetStatus: IndexingStatus = restorePreviousStatusOnError
-        ? currentPreviousIndexingStatus
-        : "FAILED";
+      const cancelled = isCancellationError(error);
+      const targetStatus: IndexingStatus =
+        cancelled || restorePreviousStatusOnError
+          ? currentPreviousIndexingStatus
+          : "FAILED";
+      const failureReason =
+        !cancelled && targetStatus === "FAILED"
+          ? safeIndexingErrorMessage(error)
+          : null;
       await db.$transaction(async (tx) => {
         await authorizeIndexWrite(tx, actorUserId, workspaceId, repositoryId, designatedSyncUserId);
-        await tx.repository.updateMany({ where: { id: repositoryId, workspaceId, indexingStatus: "INDEXING" }, data: { indexingStatus: targetStatus, indexingHeartbeatAt: null } });
+        await tx.repository.updateMany({
+          where: { id: repositoryId, workspaceId, indexingStatus: "INDEXING" },
+          data: {
+            indexingStatus: targetStatus,
+            indexingHeartbeatAt: null,
+            ...(!cancelled && targetStatus === "FAILED"
+              ? { indexingError: failureReason }
+              : {}),
+          },
+        });
       })
         .catch(() => {});
     }

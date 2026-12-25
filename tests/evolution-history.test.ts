@@ -31,8 +31,8 @@ describe("repository evolution analysis", () => {
     assert.equal(compareDependencyManifests([{ path: "package.json", before: "{", after: "{}" }]).status, "UNAVAILABLE");
   });
 
-  it("compares bounded TypeScript exports and top-level symbols", () => {
-    const result = compareSourceSymbols([
+  it("compares bounded TypeScript exports and top-level symbols", async () => {
+    const result = await compareSourceSymbols([
       {
         path: "src/refunds.ts",
         status: "MODIFIED",
@@ -141,7 +141,7 @@ describe("repository evolution analysis", () => {
           id: "membership-1", workspaceId: "workspace-1", userId: "user-1", role: "MEMBER" as never,
           createdAt: new Date(), updatedAt: new Date(), lastActiveAt: null,
         }),
-        canRead: async () => ({ allowed: false, revoked: false }),
+        canRead: async () => ({ allowed: false, revoked: false, unavailable: false }),
       }),
       (error: unknown) => error instanceof ServiceError && error.statusCode === 403 && !error.message.includes("private/secret"),
     );

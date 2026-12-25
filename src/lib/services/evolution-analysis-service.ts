@@ -303,9 +303,9 @@ function symbolNodes(nodes: readonly ParsedGraphNode[]): Map<string, ParsedGraph
   return result;
 }
 
-export function compareSourceSymbols(
+export async function compareSourceSymbols(
   files: readonly { path: string; status: "ADDED" | "MODIFIED" | "DELETED"; before: string | null; after: string | null }[],
-): { readonly status: "CHECKED" | "UNAVAILABLE"; readonly changes: readonly AnalyzedSymbolChange[] } {
+): Promise<{ readonly status: "CHECKED" | "UNAVAILABLE"; readonly changes: readonly AnalyzedSymbolChange[] }> {
   const sourceFiles = files.filter((file) => sourceFile(file.path, file.before ?? file.after ?? "") !== null);
   if (sourceFiles.length > SYMBOL_FILE_LIMIT) return { status: "UNAVAILABLE", changes: [] };
   if (sourceFiles.some((file) => (file.before ? Buffer.byteLength(file.before, "utf8") : 0) > SOURCE_SIZE_LIMIT || (file.after ? Buffer.byteLength(file.after, "utf8") : 0) > SOURCE_SIZE_LIMIT)) {
@@ -315,8 +315,8 @@ export function compareSourceSymbols(
   if (totalBytes > SYMBOL_TOTAL_SIZE_LIMIT) return { status: "UNAVAILABLE", changes: [] };
   const beforeInputs = sourceFiles.flatMap((file) => file.before !== null ? [sourceFile(file.path, file.before)!] : []);
   const afterInputs = sourceFiles.flatMap((file) => file.after !== null ? [sourceFile(file.path, file.after)!] : []);
-  const before = symbolNodes(parseTypeScriptFiles(beforeInputs).nodes);
-  const after = symbolNodes(parseTypeScriptFiles(afterInputs).nodes);
+  const before = symbolNodes((await parseTypeScriptFiles(beforeInputs)).nodes);
+  const after = symbolNodes((await parseTypeScriptFiles(afterInputs)).nodes);
   const changes: AnalyzedSymbolChange[] = [];
   for (const [key, node] of after) {
     const previous = before.get(key);

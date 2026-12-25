@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import { requireApiUserId } from "@/lib/auth-session";
 import { ServiceError, toHttpErrorResponse } from "@/lib/services/errors";
-import { indexWorkspaceRepository } from "@/lib/services/indexing-service";
+import { enqueueManualIndexJob } from "@/lib/services/indexing-job-service";
+import { triggerLocalIndexWorker } from "@/lib/services/indexing-maintenance-service";
+import { enforceUserRateLimit } from "@/lib/services/rate-limit";
 
 interface RouteContext {
   params: Promise<{ workspaceId: string; repositoryId: string }>;
@@ -13,6 +15,7 @@ export async function POST(
 ): Promise<NextResponse> {
   try {
     const userId = await requireApiUserId();
+    enforceUserRateLimit(userId, "repository-index", 10);
     const { workspaceId, repositoryId } = await context.params;
 
     const rawText = await request.text();
@@ -29,13 +32,17 @@ export async function POST(
       }
     }
 
-    const indexing = await indexWorkspaceRepository(
+    const result = await enqueueManualIndexJob(
       userId,
       workspaceId,
       repositoryId,
       body,
     );
-    return NextResponse.json({ indexing });
+    triggerLocalIndexWorker();
+    return NextResponse.json(result, {
+      status: 202,
+      headers: { "Cache-Control": "private, no-store" },
+    });
   } catch (error) {
     return toHttpErrorResponse(error);
   }

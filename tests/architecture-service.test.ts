@@ -142,8 +142,8 @@ describe("architecture module & layer classifier", () => {
     assert.equal(aggregateModuleLayer(byModule.get("src/lib/indexing")!.layers), "Unassigned");
   });
 
-  it("records sourceFilePath and sourceLine on IMPORTS, CALLS, and REFERENCES edges in AST parser", () => {
-    const parsed = parseTypeScriptFiles([
+  it("records sourceFilePath and sourceLine on IMPORTS, CALLS, and REFERENCES edges in AST parser", async () => {
+    const parsed = await parseTypeScriptFiles([
       {
         relativePath: "src/a.ts",
         language: "typescript",

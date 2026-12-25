@@ -64,6 +64,19 @@ enum RepositoryIndexJobStatus {
   PROCESSING
   COMPLETED
   FAILED
+  CANCELLED
+}
+
+enum RepositoryIndexJobPhase {
+  QUEUED
+  VALIDATING
+  CLONING
+  DISCOVERING
+  PARSING
+  PERSISTING
+  COMPLETED
+  FAILED
+  CANCELLED
 }
 
 enum GraphNodeKind {
@@ -84,6 +97,7 @@ enum GraphNodeKind {
 
 enum GraphEdgeType {
   IMPORTS
+  EXPORTS
   CALLS
   EXTENDS
   IMPLEMENTS
@@ -384,6 +398,7 @@ model Repository {
   visibility                RepositoryVisibility @default(PRIVATE)
   indexingStatus            IndexingStatus       @default(PENDING)
   indexingHeartbeatAt       DateTime?
+  indexingError             String?
   currentRevisionId         String?
   lastIndexedAt             DateTime?
   contentIndexedAt          DateTime?
@@ -423,6 +438,14 @@ model RepositoryIndexJob {
   batchId           String?
   kind              RepositoryIndexJobKind
   status            RepositoryIndexJobStatus @default(PENDING)
+  phase             RepositoryIndexJobPhase  @default(QUEUED)
+  requestedRef      String?
+  totalFiles        Int?
+  processedFiles    Int                      @default(0)
+  skippedFilesCount Int                      @default(0)
+  truncated         Boolean                  @default(false)
+  commitSha         String?
+  cancelRequestedAt DateTime?
   attemptCount      Int                      @default(0)
   availableAt       DateTime                 @default(now())
   startedAt         DateTime?

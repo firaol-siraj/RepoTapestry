@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -16,14 +17,22 @@ const tempDistDir = `.next-workspaces-e2e-${process.pid}`;
 const tempDistPath = path.join(projectRoot, tempDistDir);
 const port = Number(process.env.WORKSPACES_E2E_PORT ?? 3182);
 const baseUrl = `http://127.0.0.1:${port}`;
-const databaseUrl = process.env.WORKSPACES_E2E_DATABASE_URL ?? "postgresql://repotapestry_test@127.0.0.1:16544/repotapestry_workspaces_scratch";
+const databaseUrl = process.env.WORKSPACES_E2E_DATABASE_URL ?? "postgresql://postgres@127.0.0.1:16544/repotapestry_fr02_test";
 const parsedDbUrl = new URL(databaseUrl);
-if (parsedDbUrl.port === "5432") throw new Error("WORKSPACES_E2E_DATABASE_URL must point to a scratch database, never localhost:5432.");
+if (databaseUrl !== "postgresql://postgres@127.0.0.1:16544/repotapestry_fr02_test" || parsedDbUrl.port !== "16544") {
+  throw new Error("WORKSPACES_E2E_DATABASE_URL must use the approved disposable FR-02 database on 127.0.0.1:16544.");
+}
 const secret = "workspaces-e2e-only-secret-that-is-long-enough";
 const outputDir = path.join(projectRoot, "artifacts", "workspaces");
 const db = new Pool({ connectionString: databaseUrl, max: 3, connectionTimeoutMillis: 5000 });
 const results = [];
 const browserErrors = [];
+let expectedBadRequestConsoleErrors = 0;
+let expectedConflictConsoleErrors = 0;
+let mockGitHubServer;
+let mockGitHubBaseUrl = "";
+const tsconfigPath = path.join(projectRoot, "tsconfig.json");
+let originalTsconfig = null;
 let server;
 let serverLog = "";
 let browser;
@@ -61,6 +70,16 @@ async function waitForServer() {
   throw new Error(`Next.js workspace e2e server did not become ready within 120 seconds. Recent server output: ${serverLog.slice(-2500)}`);
 }
 
+async function verifyDisposableDatabase() {
+  const result = await db.query(
+    "SELECT current_database() AS current_database, inet_server_port() AS inet_server_port, current_setting('data_directory') AS data_directory",
+  );
+  const identity = result.rows[0];
+  assert(identity?.current_database === "repotapestry_fr02_test", "E2E database name does not match the approved scratch database");
+  assert(Number(identity?.inet_server_port) === 16544, "E2E database is not on port 16544");
+  assert(identity?.data_directory === "/home/firaol/pg-fr02", "E2E database data directory is not /home/firaol/pg-fr02");
+}
+
 async function waitForVerificationCode(email) {
   const escapedEmail = email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const pattern = new RegExp(`Verification code to ${escapedEmail}: (\\d{6})`);
@@ -77,7 +96,16 @@ function watchPage(page) {
   page.on("pageerror", (error) => browserErrors.push(error.message));
   page.on("console", (message) => {
     if (message.type() === "error") {
-      browserErrors.push(message.text().replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[email]").replace(/https?:\/\/\S+/g, "[url]"));
+      const consoleText = message.text();
+      if (expectedBadRequestConsoleErrors > 0 && /status of 400 \(Bad Request\)/.test(consoleText)) {
+        expectedBadRequestConsoleErrors -= 1;
+        return;
+      }
+      if (expectedConflictConsoleErrors > 0 && /status of 409 \(Conflict\)/.test(consoleText)) {
+        expectedConflictConsoleErrors -= 1;
+        return;
+      }
+      browserErrors.push(consoleText.replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[email]").replace(/https?:\/\/\S+/g, "[url]"));
     }
   });
   return page;
@@ -119,7 +147,39 @@ async function useRepositoryFonts(page) {
   ` });
 }
 
+async function startMockGitHubApiServer() {
+  const repoPayload = JSON.stringify({
+    id: 23879823,
+    name: "is",
+    full_name: "sindresorhus/is",
+    description: "Type check values: `typeof` with superpowers",
+    private: false,
+    visibility: "public",
+    default_branch: "main",
+    html_url: "https://github.com/sindresorhus/is",
+    owner: { login: "sindresorhus" },
+  });
+  mockGitHubServer = http.createServer((req, res) => {
+    const reqPath = (req.url ?? "/").split("?")[0];
+    if (req.method === "GET" && (reqPath === "/repos/sindresorhus/is" || reqPath === "/repositories/23879823")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(repoPayload);
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ message: "Not Found" }));
+  });
+  await new Promise((resolve) => mockGitHubServer.listen(0, "127.0.0.1", resolve));
+  const address = mockGitHubServer.address();
+  mockGitHubBaseUrl = `http://127.0.0.1:${address.port}`;
+}
+
 async function main() {
+  await verifyDisposableDatabase();
+  originalTsconfig = await readFile(tsconfigPath, "utf8");
+  if (process.env.LIVE_GITHUB_E2E !== "1") {
+    await startMockGitHubApiServer();
+  }
   await rm(tempDistPath, { recursive: true, force: true });
   await mkdir(outputDir, { recursive: true });
 
@@ -139,6 +199,7 @@ async function main() {
       SNAPSHOT_STORAGE_DIR: path.join(os.tmpdir(), `repotapestry-workspaces-snapshots-${process.pid}`),
       GITHUB_CLIENT_ID: "",
       GITHUB_CLIENT_SECRET: "",
+      ...(mockGitHubBaseUrl ? { GITHUB_API_BASE_URL: mockGitHubBaseUrl } : {}),
       RESEND_API_KEY: "",
       EMAIL_FROM: "",
       TERMS_URL: "",
@@ -265,6 +326,162 @@ async function main() {
     testUserId = dbUser.rows[0].id;
     const membership = await db.query(`SELECT role FROM "WorkspaceMember" WHERE "workspaceId" = $1 AND "userId" = $2`, [createBody.workspace.id, testUserId]);
     assert(membership.rows[0]?.role === "OWNER", "creator membership was not OWNER");
+
+    await record("disconnected workspace owner imports and tracks a public GitHub URL", async () => {
+      const workspaceId = createBody.workspace.id;
+      await page.goto(`${baseUrl}/dashboard/repositories/new?workspace=${encodeURIComponent(workspaceId)}`, { waitUntil: "domcontentloaded" });
+      const importSection = page.getByRole("region", { name: "Import repository by GitHub URL" });
+      const repositoryUrlInput = importSection.getByLabel("GitHub repository URL");
+      await page.getByRole("region", { name: "GitHub not connected" }).getByRole("button", { name: "Connect GitHub" }).waitFor();
+
+      await repositoryUrlInput.fill("https://github.com.evil.invalid/sindresorhus/is");
+      const invalidResponsePromise = page.waitForResponse((response) => response.url().endsWith(`/api/workspaces/${workspaceId}/repositories/import`) && response.request().method() === "POST");
+      expectedBadRequestConsoleErrors += 1;
+      await importSection.getByRole("button", { name: "Import repository" }).click();
+      const invalidResponse = await invalidResponsePromise;
+      assert(invalidResponse.status() === 400, `invalid URL returned ${invalidResponse.status()}, expected 400`);
+      await page.getByRole("alert").filter({ hasText: /github.com|repository URL/i }).waitFor();
+      expectedBadRequestConsoleErrors = 0;
+
+      await repositoryUrlInput.fill("https://github.com/sindresorhus/is");
+      const importResponsePromise = page.waitForResponse((response) => response.url().endsWith(`/api/workspaces/${workspaceId}/repositories/import`) && response.request().method() === "POST");
+      await importSection.getByRole("button", { name: "Import repository" }).click();
+      const importResponse = await importResponsePromise;
+      const importText = await importResponse.text();
+      assert(importResponse.status() === 202, `public URL import returned ${importResponse.status()}: ${importText}`);
+      const importPayload = JSON.parse(importText);
+      assert(importPayload.repository?.fullName === "sindresorhus/is", "import response returned an unexpected repository");
+      assert(importPayload.job?.kind === "MANUAL" && importPayload.job?.phase === "QUEUED", "import response omitted the queued MANUAL job");
+      assert(importPayload.deduplicated === false, "new public URL import was unexpectedly deduplicated");
+
+      const queuedRows = await db.query(
+        `SELECT r."visibility", r."syncUserId", j."kind", j."status", j."phase"
+         FROM "Repository" r JOIN "RepositoryIndexJob" j
+           ON j."repositoryId" = r."id" AND j."workspaceId" = r."workspaceId"
+         WHERE r."id" = $1 AND j."id" = $2`,
+        [importPayload.repository.id, importPayload.job.id],
+      );
+      assert(queuedRows.rows[0]?.visibility === "PUBLIC", "public repository visibility was not persisted");
+      assert(queuedRows.rows[0]?.syncUserId === null, "public URL import unexpectedly required or stored an OAuth sync user");
+      assert(queuedRows.rows[0]?.kind === "MANUAL" && ["PENDING", "PROCESSING"].includes(queuedRows.rows[0]?.status), "repository import did not persist an active MANUAL job");
+
+      await page.waitForURL((url) => url.pathname === `/workspaces/${workspaceId}/repositories/${importPayload.repository.id}`, { timeout: 30_000 });
+      const ingestionStatus = page.getByRole("region", { name: "Ingestion status" });
+      await ingestionStatus.waitFor({ state: "visible", timeout: 30_000 });
+      await ingestionStatus.getByText(/Queued|Ingesting|Codebase intelligence is ready|Ingestion failed/i).first().waitFor({ timeout: 30_000 });
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.getByRole("region", { name: "Ingestion status" }).getByText(/Queued|Ingesting|Codebase intelligence is ready|Ingestion failed/i).first().waitFor({ timeout: 30_000 });
+      const afterReload = await page.evaluate(async ({ workspaceId: expectedWorkspaceId, repositoryId, jobId }) => {
+        const response = await fetch(`/api/workspaces/${expectedWorkspaceId}/repositories/${repositoryId}/jobs/${jobId}`, { cache: "no-store" });
+        return { status: response.status, body: await response.json() };
+      }, { workspaceId, repositoryId: importPayload.repository.id, jobId: importPayload.job.id });
+      assert(afterReload.status === 200 && afterReload.body.job?.id === importPayload.job.id, "repository details did not restore the same job after reload");
+      const observedJobStates = [];
+      const completionDeadline = Date.now() + 180_000;
+      let terminalJob = null;
+      while (Date.now() < completionDeadline) {
+        const observed = await page.evaluate(async ({ workspaceId: expectedWorkspaceId, repositoryId, jobId }) => {
+          const response = await fetch(`/api/workspaces/${expectedWorkspaceId}/repositories/${repositoryId}/jobs/${jobId}`, { cache: "no-store" });
+          return { ok: response.ok, body: await response.json() };
+        }, { workspaceId, repositoryId: importPayload.repository.id, jobId: importPayload.job.id });
+        const job = observed.body?.job;
+        if (observed.ok && job) {
+          const state = `${job.status}/${job.phase}/attempt-${job.attemptCount}/files-${job.processedFiles}`;
+          if (observedJobStates.at(-1) !== state && observedJobStates.length < 40) observedJobStates.push(state);
+          if (job.status === "COMPLETED" || job.status === "FAILED") {
+            terminalJob = job;
+            break;
+          }
+        }
+        await delay(1_000);
+      }
+      if (!terminalJob) {
+        const diagnostics = await db.query(
+          `SELECT j."status", j."phase", j."attemptCount", r."indexingStatus",
+                  EXTRACT(EPOCH FROM (NOW() - r."indexingHeartbeatAt"))::int AS "heartbeatAgeSeconds",
+                  (j."lastError" IS NOT NULL) AS "hasJobError"
+           FROM "RepositoryIndexJob" j
+           JOIN "Repository" r ON r."id" = j."repositoryId" AND r."workspaceId" = j."workspaceId"
+           WHERE j."id" = $1 AND j."workspaceId" = $2`,
+          [importPayload.job.id, workspaceId],
+        );
+        const job = diagnostics.rows[0];
+        throw new Error(`public clone did not reach a terminal state; API states: ${observedJobStates.join(", ") || "none"}; database state: ${job ? `${job.status}/${job.phase}, attempt ${job.attemptCount}, repository ${job.indexingStatus}, heartbeat age ${job.heartbeatAgeSeconds ?? "unknown"}s, error recorded ${job.hasJobError}` : "job disappeared"}`);
+      }
+      const terminal = await page.evaluate(async ({ workspaceId: expectedWorkspaceId, repositoryId, jobId }) => {
+        const response = await fetch(`/api/workspaces/${expectedWorkspaceId}/repositories/${repositoryId}/jobs/${jobId}`, { cache: "no-store" });
+        return await response.json();
+      }, { workspaceId, repositoryId: importPayload.repository.id, jobId: importPayload.job.id });
+      assert(terminalJob.status === "COMPLETED", `real public GitHub clone ended ${terminalJob.status}: ${terminalJob.lastError ?? "no job error"}; observations: ${observedJobStates.join(", ")}`);
+      assert(terminal.job?.status === "COMPLETED", `job status changed after completion: ${terminal.job?.status ?? "unavailable"}; observations: ${observedJobStates.join(", ")}`);
+      await page.getByText("Codebase intelligence is ready").waitFor({ timeout: 15_000 });
+
+      const persisted = await db.query(
+        `SELECT r."indexingStatus", r."syncUserId", r."contentCommitSha",
+                rr."commitSha" AS "revisionCommitSha", j."status" AS "jobStatus", j."commitSha" AS "jobCommitSha",
+                (SELECT COUNT(*)::int FROM "RepositoryFile" f WHERE f."repositoryId" = r."id") AS "fileCount",
+                (SELECT COUNT(*)::int FROM "GraphNode" n WHERE n."repositoryId" = r."id") AS "nodeCount",
+                (SELECT COUNT(*)::int FROM "GraphSnapshot" g WHERE g."repositoryId" = r."id") AS "graphSnapshotCount"
+         FROM "Repository" r
+         JOIN "RepositoryIndexJob" j ON j."repositoryId" = r."id" AND j."workspaceId" = r."workspaceId"
+         LEFT JOIN "RepositoryRevision" rr ON rr."id" = r."currentRevisionId" AND rr."repositoryId" = r."id"
+         WHERE r."id" = $1 AND j."id" = $2`,
+        [importPayload.repository.id, importPayload.job.id],
+      );
+      const indexed = persisted.rows[0];
+      assert(indexed?.indexingStatus === "READY" && indexed.jobStatus === "COMPLETED", "repository did not finish in READY state");
+      assert(indexed.syncUserId === null, "public repository indexing depended on a GitHub OAuth account");
+      assert(typeof indexed.jobCommitSha === "string" && /^[0-9a-f]{40}$/i.test(indexed.jobCommitSha), "worker did not record the actual clone commit SHA");
+      assert(indexed.contentCommitSha === indexed.jobCommitSha && indexed.revisionCommitSha === indexed.jobCommitSha, "repository, revision and job commit SHAs do not match");
+      assert(indexed.fileCount > 0 && indexed.graphSnapshotCount === 1 && indexed.nodeCount > 0, "real source files and parsed graph were not persisted");
+
+      expectedConflictConsoleErrors += 1;
+      const duplicate = await page.evaluate(async ({ workspaceId: expectedWorkspaceId }) => {
+        const response = await fetch(`/api/workspaces/${expectedWorkspaceId}/repositories/import`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: "https://github.com/sindresorhus/is" }),
+        });
+        return { status: response.status, body: await response.json() };
+      }, { workspaceId });
+      assert(duplicate.status === 409, `duplicate import returned ${duplicate.status}, expected 409`);
+      expectedConflictConsoleErrors = 0;
+      const counts = await db.query(
+        `SELECT (SELECT COUNT(*)::int FROM "Repository" WHERE "workspaceId" = $1 AND "fullName" = 'sindresorhus/is') AS repositories,
+                (SELECT COUNT(*)::int FROM "RepositoryIndexJob" WHERE "workspaceId" = $1 AND "repositoryId" = $2) AS jobs`,
+        [workspaceId, importPayload.repository.id],
+      );
+      assert(counts.rows[0]?.repositories === 1 && counts.rows[0]?.jobs === 1, "duplicate import created an extra repository or job");
+
+      const cancelJobId = `fr04_cancel_${process.pid}`;
+      await db.query(
+        `INSERT INTO "RepositoryIndexJob" ("id", "workspaceId", "repositoryId", "requestedByUserId", "kind", "status", "phase", "availableAt", "createdAt", "updatedAt")
+         VALUES ($1, $2, $3, $4, 'MANUAL', 'PENDING', 'QUEUED', NOW() + INTERVAL '5 minutes', NOW(), NOW())`,
+        [cancelJobId, workspaceId, importPayload.repository.id, testUserId],
+      );
+      await page.reload({ waitUntil: "domcontentloaded" });
+      const cancelButton = page.getByRole("button", { name: "Cancel ingestion" });
+      await cancelButton.waitFor({ timeout: 15_000 });
+      const cancelResponsePromise = page.waitForResponse((response) => response.url().endsWith(`/jobs/${cancelJobId}/cancel`) && response.request().method() === "POST");
+      await cancelButton.click();
+      const cancelResponse = await cancelResponsePromise;
+      const cancelPayload = await cancelResponse.json();
+      assert(cancelResponse.status() === 200 && cancelPayload.job?.status === "CANCELLED", "pending ingestion cancellation did not complete");
+      await page.getByRole("status").filter({ hasText: "Repository ingestion cancelled." }).waitFor({ timeout: 10_000 });
+
+      const failedJobId = `fr04_failed_${process.pid}`;
+      await db.query(
+        `UPDATE "Repository" SET "indexingStatus" = 'FAILED', "indexingError" = 'E2E failure-state fixture' WHERE "id" = $1`,
+        [importPayload.repository.id],
+      );
+      await db.query(
+        `INSERT INTO "RepositoryIndexJob" ("id", "workspaceId", "repositoryId", "requestedByUserId", "kind", "status", "phase", "completedAt", "lastError", "availableAt", "createdAt", "updatedAt")
+         VALUES ($1, $2, $3, $4, 'MANUAL', 'FAILED', 'FAILED', NOW(), 'E2E failure-state fixture', NOW(), NOW(), NOW())`,
+        [failedJobId, workspaceId, importPayload.repository.id, testUserId],
+      );
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.getByText("Ingestion failed", { exact: false }).first().waitFor({ timeout: 15_000 });
+    });
   });
 
   await record("returning user can create a second workspace and open another workspace", async () => {
@@ -383,6 +600,8 @@ try {
   if (signedContext) await signedContext.close().catch(() => {});
   if (workspaceIds.length) await db.query(`DELETE FROM "Workspace" WHERE "id" = ANY($1::text[])`, [workspaceIds]).catch(() => {});
   if (testUserId || inviterId) await db.query(`DELETE FROM "User" WHERE "id" = ANY($1::text[])`, [[testUserId, inviterId].filter(Boolean)]).catch(() => {});
+  if (mockGitHubServer) await new Promise((resolve) => mockGitHubServer.close(() => resolve(undefined))).catch(() => {});
+  if (originalTsconfig !== null) await writeFile(tsconfigPath, originalTsconfig, "utf8").catch(() => {});
   await db.end().catch(() => {});
   await rm(tempDistPath, { recursive: true, force: true }).catch(() => {});
 }

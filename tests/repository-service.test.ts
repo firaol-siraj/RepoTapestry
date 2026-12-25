@@ -7,12 +7,14 @@ import {
   type RepositoryVisibility,
   type WorkspaceRole,
 } from "../src/generated/prisma/client";
+import { ZodError } from "zod";
 import { ServiceError } from "../src/lib/services/errors";
 import {
-  createRepository,
   deleteRepository,
   getRepositoryForWorkspace,
+  listNonPublicRepositories,
   listRepositoriesForWorkspace,
+  listRepositoriesNeedingIdentityVerification,
   updateRepository,
 } from "../src/lib/services/repository-service";
 
@@ -28,25 +30,63 @@ interface MockRepository {
   workspaceId: string;
   provider: RepositoryProvider;
   externalId: string | null;
+  syncUserId?: string | null;
   owner: string;
   name: string;
   fullName: string;
   defaultBranch: string;
+  trackedBranchOverride?: string | null;
+  aiExcluded?: boolean;
   visibility: RepositoryVisibility;
   indexingStatus: IndexingStatus;
+  indexingError?: string | null;
   currentRevisionId: string | null;
   lastIndexedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
 
-function createMockRepositoryDb(initialMembers: MockMember[]) {
+function createMockRepositoryDb(initialMembers: MockMember[], initialRepos: MockRepository[] = []) {
   let seq = 1;
   const members = [...initialMembers];
-  const repositories: MockRepository[] = [];
+  const repositories: MockRepository[] = [...initialRepos];
   const operationLog: string[] = [];
 
   const nextId = (prefix: string) => `${prefix}_${seq++}`;
+
+  const seedRepo = (input: {
+    workspaceId: string;
+    owner: string;
+    name: string;
+    externalId?: string | null;
+    syncUserId?: string | null;
+    defaultBranch?: string;
+    visibility?: RepositoryVisibility;
+  }): MockRepository => {
+    const now = new Date();
+    const row: MockRepository = {
+      id: nextId("repo"),
+      workspaceId: input.workspaceId,
+      provider: "GITHUB",
+      externalId: input.externalId === undefined ? "100" : input.externalId,
+      syncUserId: input.syncUserId === undefined ? "user_owner_a" : input.syncUserId,
+      owner: input.owner,
+      name: input.name,
+      fullName: `${input.owner}/${input.name}`.toLowerCase(),
+      defaultBranch: input.defaultBranch ?? "main",
+      trackedBranchOverride: null,
+      aiExcluded: false,
+      visibility: input.visibility ?? "PUBLIC",
+      indexingStatus: "PENDING",
+      indexingError: null,
+      currentRevisionId: null,
+      lastIndexedAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    repositories.push(row);
+    return row;
+  };
 
   const client = {
     $queryRaw: async () => [],
@@ -69,11 +109,12 @@ function createMockRepositoryDb(initialMembers: MockMember[]) {
       },
     },
     repository: {
-      findMany: async ({ where }: { where: { workspaceId: string } }) => {
+      findMany: async ({ where }: { where?: { workspaceId?: string; visibility?: { not: RepositoryVisibility } } } = {}) => {
         return repositories
-          .filter((r) => r.workspaceId === where.workspaceId)
+          .filter((r) => (!where?.workspaceId || r.workspaceId === where.workspaceId) && (!where?.visibility?.not || r.visibility !== where.visibility.not))
           .map((r) => ({
             ...r,
+            currentRevision: null,
             _count: { revisions: 1, graphNodes: 2, investigations: 1 },
           }));
       },
@@ -151,11 +192,8 @@ function createMockRepositoryDb(initialMembers: MockMember[]) {
       }: {
         where: { id_workspaceId: { id: string; workspaceId: string } };
         data: {
-          owner?: string;
-          name?: string;
-          fullName?: string;
-          defaultBranch?: string;
-          visibility?: RepositoryVisibility;
+          aiExcluded?: boolean;
+          trackedBranchOverride?: string | null;
         };
       }) => {
         const { id, workspaceId } = where.id_workspaceId;
@@ -168,37 +206,13 @@ function createMockRepositoryDb(initialMembers: MockMember[]) {
             clientVersion: "7.10.1",
           });
         }
-        if (
-          data.fullName !== undefined &&
-          repositories.some(
-            (r) =>
-              r.workspaceId === workspaceId &&
-              r.provider === repo.provider &&
-              r.fullName === data.fullName &&
-              r.id !== id,
-          )
-        ) {
-          throw new Prisma.PrismaClientKnownRequestError(
-            "Unique constraint failed",
-            { code: "P2002", clientVersion: "7.10.1" },
-          );
-        }
-        if (data.owner !== undefined) repo.owner = data.owner;
-        if (data.name !== undefined) repo.name = data.name;
-        if (data.fullName !== undefined) repo.fullName = data.fullName;
-        if (data.defaultBranch !== undefined)
-          repo.defaultBranch = data.defaultBranch;
-        if (data.visibility !== undefined) repo.visibility = data.visibility;
+        if (data.aiExcluded !== undefined) repo.aiExcluded = data.aiExcluded;
+        if (data.trackedBranchOverride !== undefined) repo.trackedBranchOverride = data.trackedBranchOverride;
         repo.updatedAt = new Date();
         return {
           ...repo,
           currentRevision: null,
-          _count: {
-            revisions: 0,
-            graphNodes: 0,
-            graphEdges: 0,
-            investigations: 0,
-          },
+          _count: { revisions: 1, graphNodes: 2, graphEdges: 3, investigations: 1 },
         };
       },
       updateMany: async () => {
@@ -256,6 +270,7 @@ function createMockRepositoryDb(initialMembers: MockMember[]) {
   return {
     db: client as unknown as Parameters<typeof updateRepository>[4],
     operationLog,
+    seedRepo,
   };
 }
 
@@ -274,47 +289,9 @@ describe("repository-service", () => {
     { id: "m4", workspaceId: WS_B, userId: OWNER_B, role: "OWNER" },
   ];
 
-  it("creates repositories for OWNER/ADMIN, rejects MEMBER/non-member, and prevents duplicates", async () => {
-    const { db } = createMockRepositoryDb(baseMembers);
-
-    const created = await createRepository(
-      ADMIN_A,
-      WS_A,
-      { owner: "Vercel", name: "Next.js", defaultBranch: "canary", visibility: "PUBLIC" },
-      db,
-    );
-    assert.equal(created.fullName, "vercel/next.js");
-    assert.equal(created.defaultBranch, "canary");
-    assert.equal(created.visibility, "PUBLIC");
-
-    // Case-variant duplicate is rejected with 409
-    await assert.rejects(
-      () => createRepository(OWNER_A, WS_A, { owner: "vercel", name: "next.js" }, db),
-      (err: unknown) =>
-        err instanceof ServiceError && err.code === "CONFLICT" && err.statusCode === 409,
-    );
-
-    // MEMBER cannot create
-    await assert.rejects(
-      () => createRepository(MEMBER_A, WS_A, { owner: "prisma", name: "prisma" }, db),
-      (err: unknown) => err instanceof ServiceError && err.statusCode === 403,
-    );
-
-    // Non-member cannot create
-    await assert.rejects(
-      () => createRepository(OWNER_B, WS_A, { owner: "prisma", name: "prisma" }, db),
-      (err: unknown) => err instanceof ServiceError && err.statusCode === 403,
-    );
-  });
-
   it("enforces workspace isolation and prevents cross-workspace IDOR on get/update/delete", async () => {
-    const { db } = createMockRepositoryDb(baseMembers);
-    const repo = await createRepository(
-      OWNER_A,
-      WS_A,
-      { owner: "prisma", name: "prisma" },
-      db,
-    );
+    const { db, seedRepo } = createMockRepositoryDb(baseMembers);
+    const repo = seedRepo({ workspaceId: WS_A, owner: "prisma", name: "prisma" });
 
     // MEMBER in WS_A can list and view
     const allowAccessDeps = {
@@ -322,17 +299,17 @@ describe("repository-service", () => {
       getAccessToken: async () => "stub-token",
       githubClient: {
         listAccessibleRepositories: async () => { throw new Error("unused"); },
-        getRepositoryById: async () => { throw new Error("unused"); },
-        getRepositoryByFullName: async (_token: string, owner: string, name: string) => ({
-          externalId: "1",
-          owner,
-          name,
-          fullName: `${owner}/${name}`.toLowerCase(),
+        getRepositoryById: async (_token: string, externalId: string) => ({
+          externalId,
+          owner: "prisma",
+          name: "prisma",
+          fullName: "prisma/prisma",
           description: null,
-          visibility: "PRIVATE" as const,
+          visibility: "PUBLIC" as const,
           defaultBranch: "main",
-          url: `https://github.com/${owner}/${name}`,
+          url: "https://github.com/prisma/prisma",
         }),
+        getRepositoryByFullName: async () => { throw new Error("unused"); },
       },
     };
     const listA = await listRepositoriesForWorkspace(MEMBER_A, WS_A, db, allowAccessDeps);
@@ -364,7 +341,7 @@ describe("repository-service", () => {
           OWNER_B,
           WS_B,
           repo.id,
-          { defaultBranch: "hacked" },
+          { aiExcluded: true },
           db,
         ),
       (err: unknown) =>
@@ -378,40 +355,30 @@ describe("repository-service", () => {
   });
 
   it("returns details only after the requesting member's GitHub access is verified", async () => {
-    const { db } = createMockRepositoryDb(baseMembers);
-    const readableRepo = await createRepository(
-      OWNER_A,
-      WS_A,
-      { owner: "acme", name: "readable" },
-      db,
-    );
-    const unreadableRepo = await createRepository(
-      OWNER_A,
-      WS_A,
-      { owner: "acme", name: "private-to-another-member" },
-      db,
-    );
+    const { db, seedRepo } = createMockRepositoryDb(baseMembers);
+    const readableRepo = seedRepo({ workspaceId: WS_A, owner: "acme", name: "readable", externalId: "101" });
+    const unreadableRepo = seedRepo({ workspaceId: WS_A, owner: "acme", name: "private-to-another-member", externalId: "102" });
     const accessDeps = {
       skipCache: true,
       getAccessToken: async () => "member-token",
       githubClient: {
         listAccessibleRepositories: async () => { throw new Error("unused"); },
-        getRepositoryById: async () => { throw new Error("unused"); },
-        getRepositoryByFullName: async (_token: string, owner: string, name: string) => {
-          if (name === "private-to-another-member") {
+        getRepositoryById: async (_token: string, externalId: string) => {
+          if (externalId === "102") {
             throw new ServiceError("NOT_FOUND", 404, "Not readable by this GitHub user.");
           }
           return {
-            externalId: "github-readable",
-            owner,
-            name,
-            fullName: `${owner}/${name}`,
+            externalId,
+            owner: "acme",
+            name: "readable",
+            fullName: "acme/readable",
             description: null,
-            visibility: "PRIVATE" as const,
+            visibility: "PUBLIC" as const,
             defaultBranch: "main",
-            url: `https://github.com/${owner}/${name}`,
+            url: "https://github.com/acme/readable",
           };
         },
+        getRepositoryByFullName: async () => { throw new Error("unused"); },
       },
     };
 
@@ -429,7 +396,7 @@ describe("repository-service", () => {
       ...accessDeps,
       githubClient: {
         ...accessDeps.githubClient,
-        getRepositoryByFullName: async () => {
+        getRepositoryById: async () => {
           throw new ServiceError("NOT_FOUND", 404, "Not readable by this GitHub user.");
         },
       },
@@ -440,8 +407,6 @@ describe("repository-service", () => {
         error instanceof ServiceError && error.code === "NOT_FOUND" && error.statusCode === 404,
     );
 
-    // After opening a readable repository, substituting a different repository
-    // ID still triggers a separate GitHub check for the new row.
     await assert.rejects(
       () => getRepositoryForWorkspace(MEMBER_A, WS_A, unreadableRepo.id, db, accessDeps),
       (error: unknown) =>
@@ -456,13 +421,8 @@ describe("repository-service", () => {
   });
 
   it("fails closed when GitHub access is revoked or cannot be checked", async () => {
-    const { db } = createMockRepositoryDb(baseMembers);
-    const repo = await createRepository(
-      OWNER_A,
-      WS_A,
-      { owner: "acme", name: "access-check-failure" },
-      db,
-    );
+    const { db, seedRepo } = createMockRepositoryDb(baseMembers);
+    const repo = seedRepo({ workspaceId: WS_A, owner: "acme", name: "access-check-failure", externalId: "103", visibility: "PRIVATE" });
     const accessDeps = {
       skipCache: true,
       getAccessToken: async () => {
@@ -487,27 +447,23 @@ describe("repository-service", () => {
         getAccessToken: async () => "member-token",
         githubClient: {
           listAccessibleRepositories: async () => { throw new Error("unused"); },
-          getRepositoryById: async () => { throw new Error("unused"); },
-          getRepositoryByFullName: async () => { throw new Error("GitHub is unavailable"); },
+          getRepositoryById: async () => { throw new ServiceError("BAD_GATEWAY", 502, "GitHub is unavailable"); },
+          getRepositoryByFullName: async () => { throw new Error("unused"); },
         },
       }),
       (error: unknown) =>
-        error instanceof ServiceError && error.code === "NOT_FOUND" && error.statusCode === 404,
+        error instanceof ServiceError && error.code === "BAD_GATEWAY" && error.statusCode === 502,
     );
   });
 
-  it("updates repository metadata and safely deletes dependent records in order", async () => {
-    const { db, operationLog } = createMockRepositoryDb(baseMembers);
-    const repo = await createRepository(
-      OWNER_A,
-      WS_A,
-      { owner: "acme", name: "core" },
-      db,
-    );
+  it("rejects identity changes in updateRepository, updates settings, and lists legacy audit records", async () => {
+    const { db, operationLog, seedRepo } = createMockRepositoryDb(baseMembers);
+    const repo = seedRepo({ workspaceId: WS_A, owner: "acme", name: "core", externalId: "200" });
+    seedRepo({ workspaceId: WS_A, owner: "acme", name: "legacy-null-sync", externalId: null, syncUserId: null, visibility: "PRIVATE" });
 
     // MEMBER cannot update or delete
     await assert.rejects(
-      () => updateRepository(MEMBER_A, WS_A, repo.id, { defaultBranch: "dev" }, db),
+      () => updateRepository(MEMBER_A, WS_A, repo.id, { aiExcluded: true }, db),
       (err: unknown) => err instanceof ServiceError && err.statusCode === 403,
     );
     await assert.rejects(
@@ -515,17 +471,31 @@ describe("repository-service", () => {
       (err: unknown) => err instanceof ServiceError && err.statusCode === 403,
     );
 
-    // ADMIN can update metadata
+    // PATCH must reject owner/name/defaultBranch/visibility overrides
+    await assert.rejects(
+      () => updateRepository(ADMIN_A, WS_A, repo.id, { owner: "evil", name: "hacked", visibility: "PUBLIC" }, db),
+      ZodError,
+    );
+
+    // ADMIN can update allowed settings
     const updated = await updateRepository(
       ADMIN_A,
       WS_A,
       repo.id,
-      { name: "core-api", defaultBranch: "develop", visibility: "INTERNAL" },
+      { aiExcluded: true, trackedBranchOverride: "develop" },
       db,
     );
-    assert.equal(updated.fullName, "acme/core-api");
-    assert.equal(updated.defaultBranch, "develop");
-    assert.equal(updated.visibility, "INTERNAL");
+    assert.equal(updated.aiExcluded, true);
+    assert.equal(updated.fullName, "acme/core");
+
+    // Read-only audit queries surface legacy records without deleting them
+    const needingVerification = await listRepositoriesNeedingIdentityVerification(WS_A, db as never);
+    assert.equal(needingVerification.length, 1);
+    assert.equal(needingVerification[0]?.fullName, "acme/legacy-null-sync");
+
+    const nonPublic = await listNonPublicRepositories(WS_A, db as never);
+    assert.equal(nonPublic.length, 1);
+    assert.equal(nonPublic[0]?.visibility, "PRIVATE");
 
     // ADMIN can delete repository and cleans up FK-restricted children in order
     const deleted = await deleteRepository(ADMIN_A, WS_A, repo.id, db);
@@ -540,8 +510,5 @@ describe("repository-service", () => {
       "repositoryRevision.deleteMany",
       "repository.deleteMany",
     ]);
-
-    const remaining = await listRepositoriesForWorkspace(OWNER_A, WS_A, db, { skipCache: true });
-    assert.equal(remaining.length, 0);
   });
 });

@@ -1,4 +1,7 @@
 import "server-only";
+import * as fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { prisma } from "@/lib/prisma";
 import { getGitHubBranchHead } from "@/lib/integrations/github-head";
 import { resolveEffectiveIndexingSettings } from "@/lib/indexing/file-exclusions";
@@ -7,7 +10,7 @@ import { processWorkspaceSnapshotCleanupTasks } from "@/lib/services/workspace-s
 import { processDueWorkspaceGitHubDisconnects } from "@/lib/services/github-disconnect-service";
 import { indexWorkspaceRepository } from "@/lib/services/indexing-service";
 import { queueAutomaticIndexJob } from "@/lib/services/indexing-settings-service";
-import { ServiceError } from "@/lib/services/errors";
+import { isCancellationError, ServiceError } from "@/lib/services/errors";
 import { lockWorkspaceForMutation } from "@/lib/services/workspace-service";
 import { can, type SettingsRole } from "@/lib/settings/permissions";
 
@@ -16,6 +19,23 @@ const MAX_JOBS_PER_RUN = 12;
 const MAX_RETENTION_WORKSPACES_PER_RUN = 25;
 const MAX_INDEX_JOB_ATTEMPTS = 3;
 const STALE_INDEX_JOB_MS = 30 * 60 * 1000;
+// Matches DEFAULT_STALE_LOCK_MS in indexing-service.ts so long-running jobs with
+// an active 15s heartbeat are not falsely recovered at the 30-minute boundary.
+const ACTIVE_HEARTBEAT_WINDOW_MS = 5 * 60 * 1000;
+const ORPHANED_TEMP_PREFIXES = ["repotapestry-checkout-", "repotapestry-askpass-"] as const;
+const JOB_CANCEL_POLL_INTERVAL_MS = 2_500;
+const PROGRESS_UPDATE_MIN_INTERVAL_MS = 500;
+
+let activeLocalWorkerPromise: Promise<void> | null = null;
+
+function mapProgressStageToPhase(
+  stage: "cloning" | "checkout_complete" | "discovering" | "parsing" | "persisting",
+): "CLONING" | "DISCOVERING" | "PARSING" | "PERSISTING" {
+  if (stage === "cloning") return "CLONING";
+  if (stage === "parsing") return "PARSING";
+  if (stage === "persisting") return "PERSISTING";
+  return "DISCOVERING";
+}
 
 export function isSafeToPruneRevision(
   revision: { readonly id: string; readonly commitSha: string; readonly committedAt: Date | null; readonly createdAt: Date; readonly hasInvestigations: boolean; readonly hasEvidence: boolean },
@@ -130,12 +150,13 @@ async function pollRepositoryHeads(): Promise<{ checked: number; queued: number;
 export async function processQueuedIndexJobs(
   limit = MAX_JOBS_PER_RUN,
   dependencies: { readonly db?: typeof prisma; readonly runIndex?: typeof indexWorkspaceRepository; readonly workspaceId?: string } = {},
-): Promise<{ completed: number; retried: number; failed: number }> {
+): Promise<{ completed: number; retried: number; failed: number; cancelled: number }> {
   const db = dependencies.db ?? prisma;
   const runIndex = dependencies.runIndex ?? indexWorkspaceRepository;
   let completed = 0;
   let retried = 0;
   let failed = 0;
+  let cancelled = 0;
   for (let i = 0; i < limit; i += 1) {
     const job = await db.repositoryIndexJob.findFirst({
       where: {
@@ -155,18 +176,29 @@ export async function processQueuedIndexJobs(
         select: {
           id: true,
           status: true,
+          requestedRef: true,
+          cancelRequestedAt: true,
           requestedByUserId: true,
-          repository: { select: { id: true, workspaceId: true, owner: true, name: true, syncUserId: true } },
+          repository: { select: { id: true, workspaceId: true, owner: true, name: true, visibility: true, syncUserId: true } },
         },
       });
-      if (!current || current.status !== "PENDING") return { claimed: false, failed: false, repository: null, syncUserId: null };
+      if (!current || current.status !== "PENDING") {
+        return { claimed: false, failed: false, cancelled: false, repository: null, syncUserId: null, requestedRef: null };
+      }
+      if (current.cancelRequestedAt) {
+        const cancelledJob = await tx.repositoryIndexJob.updateMany({
+          where: { id: current.id, workspaceId: job.workspaceId, status: "PENDING" },
+          data: { status: "CANCELLED", phase: "CANCELLED", completedAt: new Date(), lastError: null },
+        });
+        return { claimed: false, failed: false, cancelled: cancelledJob.count > 0, repository: null, syncUserId: null, requestedRef: null };
+      }
       const requester = current.requestedByUserId
         ? await tx.workspaceMember.findUnique({
             where: { workspaceId_userId: { workspaceId: job.workspaceId, userId: current.requestedByUserId } },
             select: { role: true },
           })
         : null;
-      const syncUserId = current.repository.syncUserId ?? current.requestedByUserId;
+      const syncUserId = current.repository.syncUserId ?? null;
       const syncMembership = syncUserId
         ? await tx.workspaceMember.findUnique({
             where: { workspaceId_userId: { workspaceId: job.workspaceId, userId: syncUserId } },
@@ -174,45 +206,104 @@ export async function processQueuedIndexJobs(
           })
         : null;
       const requesterCanIndex = current.requestedByUserId === null || (requester !== null && can(requester.role as SettingsRole, "INDEX_REPOSITORIES"));
-      if (!requesterCanIndex || !syncMembership) {
+      const syncAuthorized = syncUserId !== null
+        ? syncMembership !== null
+        : current.repository.visibility === "PUBLIC";
+      if (!requesterCanIndex || !syncAuthorized) {
         const failedJob = await tx.repositoryIndexJob.updateMany({
           where: { id: current.id, workspaceId: job.workspaceId, status: "PENDING" },
-          data: { status: "FAILED", completedAt: new Date(), lastError: "The requesting member or assigned GitHub account no longer has workspace access." },
+          data: { status: "FAILED", phase: "FAILED", completedAt: new Date(), lastError: "The requesting member or assigned GitHub account no longer has workspace access." },
         });
-        return { claimed: false, failed: failedJob.count > 0, repository: null, syncUserId: null };
+        return { claimed: false, failed: failedJob.count > 0, cancelled: false, repository: null, syncUserId: null, requestedRef: null };
       }
       const result = await tx.repositoryIndexJob.updateMany({
         where: { id: job.id, workspaceId: job.workspaceId, status: "PENDING" },
-        data: { status: "PROCESSING", startedAt: new Date(), attemptCount: { increment: 1 } },
+        data: { status: "PROCESSING", phase: "VALIDATING", startedAt: new Date(), attemptCount: { increment: 1 } },
       });
-      return { claimed: result.count > 0, failed: false, repository: current.repository, syncUserId };
+      return { claimed: result.count > 0, failed: false, cancelled: false, repository: current.repository, syncUserId, requestedRef: current.requestedRef };
     }).catch((error: unknown) => {
       // Workspace deletion cascades the queued job. A worker that selected it
       // just before deletion should treat that as a stale queue item.
       if (error instanceof ServiceError && error.statusCode === 404) {
-        return { claimed: false, failed: false, repository: null, syncUserId: null };
+        return { claimed: false, failed: false, cancelled: false, repository: null, syncUserId: null, requestedRef: null };
       }
       throw error;
     });
+    if (claim.cancelled) { cancelled += 1; continue; }
     if (claim.failed) { failed += 1; continue; }
     if (!claim.claimed || !claim.repository) continue;
 
     const repository = claim.repository;
     const syncUserId = claim.syncUserId;
-    try {
-      if (!syncUserId) throw new ServiceError("BAD_REQUEST", 400, "No GitHub OAuth account is assigned to this repository.");
+    const abortController = new AbortController();
+    let cancelPollInFlight = false;
+    const cancelPollTimer = setInterval(() => {
+      if (cancelPollInFlight || abortController.signal.aborted) return;
+      cancelPollInFlight = true;
+      void db.repositoryIndexJob
+        .findUnique({
+          where: { id: job.id },
+          select: { status: true, cancelRequestedAt: true },
+        })
+        .then((row) => {
+          if (!row || row.status !== "PROCESSING" || row.cancelRequestedAt !== null) {
+            abortController.abort();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          cancelPollInFlight = false;
+        });
+    }, JOB_CANCEL_POLL_INTERVAL_MS);
+    cancelPollTimer.unref?.();
 
+    let lastPhase: "VALIDATING" | "CLONING" | "DISCOVERING" | "PARSING" | "PERSISTING" = "VALIDATING";
+    let lastProgressWriteAt = 0;
+
+    try {
       let actorUserId = job.requestedByUserId;
       if (!actorUserId) {
-        const administrator = await prisma.workspaceMember.findFirst({ where: { workspaceId: job.workspaceId, role: { in: ["OWNER", "ADMIN"] } }, orderBy: { createdAt: "asc" }, select: { userId: true } });
+        const administrator = await db.workspaceMember.findFirst({ where: { workspaceId: job.workspaceId, role: { in: ["OWNER", "ADMIN"] } }, orderBy: { createdAt: "asc" }, select: { userId: true } });
         actorUserId = administrator?.userId ?? null;
       }
       if (!actorUserId) throw new ServiceError("FORBIDDEN", 403, "No workspace administrator is available to run indexing.");
 
-      await runIndex(actorUserId, job.workspaceId, repository.id, {}, {
-        checkoutSource: { type: "github", owner: repository.owner, name: repository.name, userId: syncUserId },
-        forceReindex: job.kind === "WORKSPACE_REINDEX",
-      });
+      const indexResult = await runIndex(
+        actorUserId,
+        job.workspaceId,
+        repository.id,
+        claim.requestedRef ? { ref: claim.requestedRef } : {},
+        {
+          checkoutSource: { type: "github", owner: repository.owner, name: repository.name, userId: syncUserId },
+          forceReindex: job.kind === "WORKSPACE_REINDEX",
+          signal: abortController.signal,
+          onProgress: (progress) => {
+            const nextPhase = mapProgressStageToPhase(progress.stage);
+            const now = Date.now();
+            const phaseChanged = nextPhase !== lastPhase;
+            if (!phaseChanged && now - lastProgressWriteAt < PROGRESS_UPDATE_MIN_INTERVAL_MS) {
+              return;
+            }
+            lastPhase = nextPhase;
+            lastProgressWriteAt = now;
+            void db.repositoryIndexJob
+              .updateMany({
+                where: { id: job.id, workspaceId: job.workspaceId, status: "PROCESSING" },
+                data: {
+                  phase: nextPhase,
+                  ...(progress.discovery
+                    ? {
+                        processedFiles: progress.discovery.discoveredFiles,
+                        skippedFilesCount: progress.discovery.skippedFiles,
+                      }
+                    : {}),
+                },
+              })
+              .catch(() => undefined);
+          },
+        },
+      );
+
       const finalStatus = await db.$transaction(async (tx) => {
         await lockWorkspaceForMutation(tx, job.workspaceId);
         const current = await tx.repositoryIndexJob.findUnique({
@@ -231,11 +322,30 @@ export async function processQueuedIndexJobs(
         if (!requesterCanIndex || !currentSyncMembership) {
           await tx.repositoryIndexJob.updateMany({
             where: { id: job.id, workspaceId: job.workspaceId, status: "PROCESSING" },
-            data: { status: "FAILED", completedAt: new Date(), lastError: "The requesting member or assigned GitHub account no longer has workspace access." },
+            data: { status: "FAILED", phase: "FAILED", completedAt: new Date(), lastError: "The requesting member or assigned GitHub account no longer has workspace access." },
           });
           return "failed" as const;
         }
-        const updated = await tx.repositoryIndexJob.updateMany({ where: { id: job.id, workspaceId: job.workspaceId, status: "PROCESSING" }, data: { status: "COMPLETED", completedAt: new Date(), lastError: null } });
+        const updated = await tx.repositoryIndexJob.updateMany({
+          where: { id: job.id, workspaceId: job.workspaceId, status: "PROCESSING" },
+          data: {
+            status: "COMPLETED",
+            phase: "COMPLETED",
+            completedAt: new Date(),
+            lastError: null,
+            ...(indexResult
+              ? {
+                  processedFiles: indexResult.discoveredFileCount,
+                  totalFiles: indexResult.discoveredFileCount,
+                  ...(indexResult.skippedFileCount !== undefined
+                    ? { skippedFilesCount: indexResult.skippedFileCount }
+                    : {}),
+                  truncated: indexResult.truncated,
+                  commitSha: indexResult.revision.commitSha,
+                }
+              : {}),
+          },
+        });
         return updated.count ? "completed" as const : "gone" as const;
       }).catch((error: unknown) => {
         if (error instanceof ServiceError && error.statusCode === 404) return "gone" as const;
@@ -244,9 +354,34 @@ export async function processQueuedIndexJobs(
       if (finalStatus === "completed") completed += 1;
       else if (finalStatus === "failed") failed += 1;
     } catch (error) {
+      if (isCancellationError(error) || abortController.signal.aborted) {
+        const cancelOutcome = await db.$transaction(async (tx) => {
+          await lockWorkspaceForMutation(tx, job.workspaceId);
+          const updated = await tx.repositoryIndexJob.updateMany({
+            where: { id: job.id, workspaceId: job.workspaceId, status: "PROCESSING" },
+            data: { status: "CANCELLED", phase: "CANCELLED", completedAt: new Date(), lastError: null },
+          });
+          return updated.count > 0;
+        }).catch((cancelErr: unknown) => {
+          if (cancelErr instanceof ServiceError && cancelErr.statusCode === 404) return false;
+          throw cancelErr;
+        });
+        if (cancelOutcome) cancelled += 1;
+        continue;
+      }
+
       const retryable = error instanceof ServiceError && (error.statusCode === 429 || error.statusCode >= 500);
       const attemptNumber = job.attemptCount + 1;
       const canRetry = retryable && attemptNumber < MAX_INDEX_JOB_ATTEMPTS;
+      console.warn("[indexing-worker] job failed", {
+        jobId: job.id,
+        repositoryId: job.repositoryId,
+        workspaceId: job.workspaceId,
+        attempt: attemptNumber,
+        statusCode: error instanceof ServiceError ? error.statusCode : 500,
+        code: error instanceof ServiceError ? error.code : "INTERNAL_ERROR",
+        retryable: canRetry,
+      });
       const failureStatus = await db.$transaction(async (tx) => {
         await lockWorkspaceForMutation(tx, job.workspaceId);
         const current = await tx.repositoryIndexJob.findUnique({
@@ -266,23 +401,160 @@ export async function processQueuedIndexJobs(
         const updated = await tx.repositoryIndexJob.updateMany({
           where: { id: job.id, workspaceId: job.workspaceId, status: "PROCESSING" },
           data: mayRetry
-            ? { status: "PENDING", availableAt: new Date(Date.now() + 60_000 * attemptNumber), startedAt: null, lastError: "Indexing will retry after a temporary service error." }
-            : { status: "FAILED", completedAt: new Date(), lastError: requesterCanIndex && currentSyncMembership ? (error instanceof ServiceError ? error.message.slice(0, 240) : "Indexing failed.") : "The requesting member or assigned GitHub account no longer has workspace access." },
+            ? { status: "PENDING", phase: "QUEUED", availableAt: new Date(Date.now() + 60_000 * attemptNumber), startedAt: null, lastError: "Indexing will retry after a temporary service error." }
+            : { status: "FAILED", phase: "FAILED", completedAt: new Date(), lastError: requesterCanIndex && currentSyncMembership ? (error instanceof ServiceError ? error.message.slice(0, 240) : "Indexing failed.") : "The requesting member or assigned GitHub account no longer has workspace access." },
         });
         return updated.count ? (mayRetry ? "retried" as const : "failed" as const) : "gone" as const;
       }).catch((statusError: unknown) => {
         if (statusError instanceof ServiceError && statusError.statusCode === 404) return "gone" as const;
-        throw statusError;
+        console.warn("[indexing-worker] failed to persist job error state", {
+          jobId: job.id,
+          repositoryId: job.repositoryId,
+          code: statusError instanceof ServiceError ? statusError.code : "UNKNOWN",
+        });
+        return "gone" as const;
       });
       if (failureStatus === "retried") retried += 1;
       else if (failureStatus === "failed") failed += 1;
+    } finally {
+      clearInterval(cancelPollTimer);
     }
   }
-  return { completed, retried, failed };
+  return { completed, retried, failed, cancelled };
 }
 
-export async function recoverStaleIndexJobs(db: typeof prisma = prisma): Promise<{ retried: number; failed: number }> {
-  const staleBefore = new Date(Date.now() - STALE_INDEX_JOB_MS);
+/**
+ * Best-effort single-flight local worker trigger for persistent Node runtimes
+ * (e.g. `next dev` / `next start`). Production deployments should still schedule
+ * `POST /api/internal/indexing-maintenance` externally as the authoritative worker.
+ */
+export function triggerLocalIndexWorker(): void {
+  if (process.env.ENABLE_INLINE_INDEX_WORKER === "false") {
+    return;
+  }
+  if (activeLocalWorkerPromise) {
+    return;
+  }
+  activeLocalWorkerPromise = (async () => {
+    try {
+      while (true) {
+        const result = await processQueuedIndexJobs(MAX_JOBS_PER_RUN);
+        const handled = result.completed + result.retried + result.failed + result.cancelled;
+        if (handled === 0) break;
+      }
+    } catch {
+      // Errors are persisted on the RepositoryIndexJob row; recoverStaleIndexJobs handles crashes.
+    } finally {
+      activeLocalWorkerPromise = null;
+    }
+  })();
+}
+
+export interface TempCheckoutCleanupResult {
+  readonly scanned: number;
+  readonly removed: number;
+  readonly skipped: number;
+  readonly failed: number;
+}
+
+export async function cleanupOrphanedTempCheckouts(options?: {
+  readonly tempRoot?: string;
+  readonly staleAfterMs?: number;
+  readonly now?: Date;
+  readonly removeDir?: (targetPath: string) => Promise<void>;
+}): Promise<TempCheckoutCleanupResult> {
+  const tempRoot = path.resolve(options?.tempRoot ?? os.tmpdir());
+  const staleAfterMs = options?.staleAfterMs ?? STALE_INDEX_JOB_MS;
+  const nowMs = (options?.now ?? new Date()).getTime();
+  const cutoffMs = nowMs - staleAfterMs;
+  const removeDir = options?.removeDir ?? ((targetPath: string) => fs.rm(targetPath, { recursive: true, force: true }));
+
+  let entries;
+  try {
+    entries = await fs.readdir(tempRoot, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") {
+      return { scanned: 0, removed: 0, skipped: 0, failed: 0 };
+    }
+    console.warn("[indexing-maintenance] failed to read temporary directory root", { code: code ?? "UNKNOWN" });
+    return { scanned: 0, removed: 0, skipped: 0, failed: 1 };
+  }
+
+  let scanned = 0;
+  let removed = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  for (const entry of entries) {
+    if (!ORPHANED_TEMP_PREFIXES.some((prefix) => entry.name.startsWith(prefix))) {
+      continue;
+    }
+    scanned += 1;
+    const targetPath = path.resolve(tempRoot, entry.name);
+    if (!targetPath.startsWith(`${tempRoot}${path.sep}`)) {
+      skipped += 1;
+      continue;
+    }
+
+    let stat;
+    try {
+      stat = await fs.lstat(targetPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") {
+        skipped += 1;
+        continue;
+      }
+      console.warn("[indexing-maintenance] failed to stat orphaned temp directory", {
+        name: entry.name,
+        code: code ?? "UNKNOWN",
+      });
+      failed += 1;
+      continue;
+    }
+
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      skipped += 1;
+      continue;
+    }
+
+    if (stat.mtimeMs >= cutoffMs) {
+      skipped += 1;
+      continue;
+    }
+
+    try {
+      await removeDir(targetPath);
+      removed += 1;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") {
+        skipped += 1;
+        continue;
+      }
+      console.warn("[indexing-maintenance] failed to remove orphaned temp directory", {
+        name: entry.name,
+        code: code ?? "UNKNOWN",
+      });
+      failed += 1;
+    }
+  }
+
+  return { scanned, removed, skipped, failed };
+}
+
+export async function recoverStaleIndexJobs(
+  db: typeof prisma = prisma,
+  options?: {
+    readonly staleAfterMs?: number;
+    readonly heartbeatWindowMs?: number;
+    readonly now?: Date;
+  },
+): Promise<{ retried: number; failed: number }> {
+  const nowMs = (options?.now ?? new Date()).getTime();
+  const staleBefore = new Date(nowMs - (options?.staleAfterMs ?? STALE_INDEX_JOB_MS));
+  const activeHeartbeatCutoff = new Date(nowMs - (options?.heartbeatWindowMs ?? ACTIVE_HEARTBEAT_WINDOW_MS));
   const staleJobs = await db.repositoryIndexJob.findMany({
     where: { status: "PROCESSING", startedAt: { lt: staleBefore } },
     take: 50,
@@ -298,14 +570,18 @@ export async function recoverStaleIndexJobs(db: typeof prisma = prisma): Promise
         where: { id: job.id },
         select: {
           id: true,
+          repositoryId: true,
           status: true,
           startedAt: true,
           attemptCount: true,
           requestedByUserId: true,
-          repository: { select: { syncUserId: true } },
+          repository: { select: { visibility: true, syncUserId: true, indexingHeartbeatAt: true } },
         },
       });
       if (!current || current.status !== "PROCESSING" || !current.startedAt || current.startedAt >= staleBefore) return null;
+      if (current.repository.indexingHeartbeatAt && current.repository.indexingHeartbeatAt >= activeHeartbeatCutoff) {
+        return null;
+      }
 
       const requester = current.requestedByUserId
         ? await tx.workspaceMember.findUnique({
@@ -313,26 +589,44 @@ export async function recoverStaleIndexJobs(db: typeof prisma = prisma): Promise
             select: { role: true },
           })
         : null;
-      const syncUserId = current.repository.syncUserId ?? current.requestedByUserId;
+      const syncUserId = current.repository.syncUserId ?? null;
       const syncMembership = syncUserId
         ? await tx.workspaceMember.findUnique({ where: { workspaceId_userId: { workspaceId: job.workspaceId, userId: syncUserId } }, select: { id: true } })
         : null;
       const requesterCanIndex = current.requestedByUserId === null || (requester !== null && can(requester.role as SettingsRole, "INDEX_REPOSITORIES"));
-      const stillAuthorized = requesterCanIndex && syncMembership !== null;
+      const syncAuthorized = syncUserId !== null
+        ? syncMembership !== null
+        : current.repository.visibility === "PUBLIC";
+      const stillAuthorized = requesterCanIndex && syncAuthorized;
       const shouldRetry = stillAuthorized && shouldRetryInterruptedIndexJob(current.attemptCount);
       const updated = await tx.repositoryIndexJob.updateMany({
         where: { id: job.id, workspaceId: job.workspaceId, status: "PROCESSING", startedAt: { lt: staleBefore } },
         data: shouldRetry
-          ? { status: "PENDING", availableAt: new Date(), startedAt: null, lastError: "Indexing will retry after an interrupted worker run." }
+          ? { status: "PENDING", phase: "QUEUED", availableAt: new Date(nowMs), startedAt: null, lastError: "Indexing will retry after an interrupted worker run." }
           : {
               status: "FAILED",
-              completedAt: new Date(),
+              phase: "FAILED",
+              completedAt: new Date(nowMs),
               lastError: stillAuthorized
                 ? "Indexing stopped before the worker completed."
                 : "The requesting member or assigned GitHub account no longer has workspace access.",
             },
       });
+      if (updated.count) {
+        await tx.repository.updateMany({
+          where: { id: current.repositoryId, workspaceId: job.workspaceId, indexingStatus: "INDEXING" },
+          data: { indexingStatus: shouldRetry ? "PENDING" : "FAILED", indexingHeartbeatAt: null },
+        });
+      }
       return updated.count ? (shouldRetry ? "retried" as const : "failed" as const) : null;
+    }).catch((error: unknown) => {
+      if (error instanceof ServiceError && error.statusCode === 404) return null;
+      console.warn("[indexing-maintenance] failed to recover stale index job", {
+        jobId: job.id,
+        workspaceId: job.workspaceId,
+        code: error instanceof ServiceError ? error.code : "UNKNOWN",
+      });
+      return null;
     });
     if (outcome === "retried") retried += 1;
     else if (outcome === "failed") failed += 1;
@@ -416,20 +710,44 @@ async function enforceHistoryRetention(): Promise<{ revisionsDeleted: number; co
   return { revisionsDeleted, commitsDeleted, snapshotFilesQueued };
 }
 
-export async function runIndexingMaintenance(): Promise<{
+export async function runIndexingMaintenance(dependencies?: {
+  readonly cleanupTempDirs?: () => Promise<TempCheckoutCleanupResult>;
+  readonly processDisconnects?: typeof processDueWorkspaceGitHubDisconnects;
+  readonly recoverJobs?: () => Promise<{ retried: number; failed: number }>;
+  readonly pollHeads?: typeof pollRepositoryHeads;
+  readonly processJobs?: () => Promise<{ completed: number; retried: number; failed: number; cancelled: number }>;
+  readonly enforceRetention?: typeof enforceHistoryRetention;
+  readonly processSnapshotCleanup?: typeof processWorkspaceSnapshotCleanupTasks;
+}): Promise<{
   headChecks: { checked: number; queued: number; rateLimited: number; skipped: number };
-  jobs: { completed: number; retried: number; recovered: number; failed: number };
+  jobs: { completed: number; retried: number; recovered: number; failed: number; cancelled: number };
   retention: { revisionsDeleted: number; commitsDeleted: number; snapshotFilesQueued: number };
   snapshotCleanup: { processed: number; completed: number; pending: number };
   githubDisconnects: { processed: number; repositoriesDeleted: number; snapshotKeysQueued: number };
+  tempCleanup: TempCheckoutCleanupResult;
 }> {
-  const githubDisconnects = await processDueWorkspaceGitHubDisconnects();
-  const recoveredJobs = await recoverStaleIndexJobs();
+  const cleanupTempDirs = dependencies?.cleanupTempDirs ?? (() => cleanupOrphanedTempCheckouts());
+  const tempCleanup = await cleanupTempDirs().catch((error: unknown) => {
+    console.warn("[indexing-maintenance] orphaned temp checkout cleanup threw unexpectedly", {
+      code: (error as NodeJS.ErrnoException | undefined)?.code ?? "UNKNOWN",
+    });
+    return { scanned: 0, removed: 0, skipped: 0, failed: 1 };
+  });
+
+  const githubDisconnects = await (dependencies?.processDisconnects ?? processDueWorkspaceGitHubDisconnects)();
+  const recoveredJobs = await (dependencies?.recoverJobs ?? (() => recoverStaleIndexJobs()))();
   const [headChecks, jobs, retention, snapshotCleanup] = await Promise.all([
-    pollRepositoryHeads(),
-    processQueuedIndexJobs(),
-    enforceHistoryRetention(),
-    processWorkspaceSnapshotCleanupTasks({ limit: 100 }),
+    (dependencies?.pollHeads ?? pollRepositoryHeads)(),
+    (dependencies?.processJobs ?? (() => processQueuedIndexJobs()))(),
+    (dependencies?.enforceRetention ?? enforceHistoryRetention)(),
+    (dependencies?.processSnapshotCleanup ?? processWorkspaceSnapshotCleanupTasks)({ limit: 100 }),
   ]);
-  return { headChecks, jobs: { ...jobs, recovered: recoveredJobs.retried, failed: jobs.failed + recoveredJobs.failed }, retention, snapshotCleanup, githubDisconnects };
+  return {
+    headChecks,
+    jobs: { ...jobs, recovered: recoveredJobs.retried, failed: jobs.failed + recoveredJobs.failed },
+    retention,
+    snapshotCleanup,
+    githubDisconnects,
+    tempCleanup,
+  };
 }

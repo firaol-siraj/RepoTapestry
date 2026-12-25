@@ -539,7 +539,7 @@ describe("workspace directory PostgreSQL integration", () => {
     await assert.rejects(
       getRepositoryEvolutionRevisionDetail(actorId, workspaceA.id, localRepository.id, foreignRevision.id, {
         db: prisma,
-        canRead: async () => ({ allowed: true, revoked: false }),
+        canRead: async () => ({ allowed: true, revoked: false, unavailable: false }),
       }),
       (error: unknown) => error instanceof ServiceError && error.statusCode === 404,
     );
