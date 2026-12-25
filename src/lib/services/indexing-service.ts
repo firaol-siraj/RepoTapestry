@@ -602,8 +602,35 @@ export async function indexWorkspaceRepository(
     }
 
     const [existingDbNodes, existingDbEdges] = await Promise.all([
-      db.graphNode.findMany({ where: { repositoryId } }),
-      db.graphEdge.findMany({ where: { repositoryId } }),
+      db.graphNode.findMany({
+        where: { repositoryId },
+        select: {
+          id: true,
+          externalKey: true,
+          kind: true,
+          name: true,
+          qualifiedName: true,
+          filePath: true,
+          language: true,
+          startLine: true,
+          endLine: true,
+          startColumn: true,
+          endColumn: true,
+          signature: true,
+          contentHash: true,
+          metadata: true,
+        },
+      }),
+      db.graphEdge.findMany({
+        where: { repositoryId },
+        select: {
+          id: true,
+          sourceNodeId: true,
+          targetNodeId: true,
+          type: true,
+          metadata: true,
+        },
+      }),
     ]);
 
     const { comparable: previousGraph, nodeIdByExternalKey } = mapExistingGraph(

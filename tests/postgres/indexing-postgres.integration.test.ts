@@ -26,6 +26,7 @@ import {
 } from "../../src/lib/services/indexing-job-service";
 import { processQueuedIndexJobs, recoverStaleIndexJobs } from "../../src/lib/services/indexing-maintenance-service";
 import { importGitHubRepositoryAndEnqueue } from "../../src/lib/services/github-repository-service";
+import { getDependencyGraphForWorkspace } from "../../src/lib/graph/dependency-graph-service";
 import { deleteRepositoriesWithDependencies, deleteWorkspace } from "../../src/lib/services/workspace-service";
 import { checkoutAndParseRepository } from "../../src/lib/parsing/repository-parse-service";
 
@@ -1050,5 +1051,270 @@ describe("PostgreSQL 18 indexing integration", () => {
     } finally {
       await fs.rm(fixtureDir, { recursive: true, force: true });
     }
+  });
+
+  it("14. persists COMPONENT nodes, multi-site evidence, and serves authorized dependency-graph queries", async () => {
+    const repo = await createTestRepo("dep-graph-" + suffix);
+    const fixtureDir = await fs.mkdtemp(path.join(os.tmpdir(), "repotapestry-dep-graph-"));
+    const snapshotStore = new LocalFilesystemSnapshotStore(snapDir);
+    const git = async (...args: string[]) => execFileAsync("git", args, {
+      cwd: fixtureDir,
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" },
+      maxBuffer: 1024 * 1024,
+    });
+
+    try {
+      await git("init", "-b", "main");
+      await fs.mkdir(path.join(fixtureDir, "src"), { recursive: true });
+      await fs.writeFile(
+        path.join(fixtureDir, "src", "Badge.tsx"),
+        "export const Badge = ({ label }: { label: string }) => <span>{label}</span>;\n",
+      );
+      await fs.writeFile(
+        path.join(fixtureDir, "src", "Dashboard.tsx"),
+        [
+          "import { Badge } from './Badge';",
+          "export default function Dashboard() {",
+          "  return (",
+          "    <div>",
+          "      <Badge label='one' />",
+          "      <Badge label='two' />",
+          "    </div>",
+          "  );",
+          "}",
+        ].join("\n"),
+      );
+      await git("add", "src");
+      await git("-c", "user.name=RepoTapestry fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "tsx components");
+
+      const indexed = await indexWorkspaceRepository(ownerId, workspaceId, repo.id, {}, {
+        snapshotStore,
+        checkoutSource: { type: "local", localPath: fixtureDir },
+        checkoutAndParse: checkoutAndParseRepository,
+      });
+      assert.equal(indexed.status, "INDEXED");
+
+      const mockRemoteRepo = {
+        externalId: repo.externalId ?? "1",
+        owner: repo.owner,
+        name: repo.name,
+        fullName: repo.fullName,
+        description: null,
+        visibility: "PUBLIC" as const,
+        defaultBranch: "main",
+        url: `https://github.com/${repo.fullName}`,
+      };
+      const allowAccess = {
+        skipCache: true,
+        getAccessToken: async () => "token",
+        githubClient: {
+          listAccessibleRepositories: async () => { throw new Error("unused"); },
+          getRepositoryByFullName: async () => mockRemoteRepo,
+          getRepositoryById: async () => mockRemoteRepo,
+        },
+      };
+
+      const componentsRes = await getDependencyGraphForWorkspace(
+        ownerId,
+        workspaceId,
+        repo.id,
+        { kind: "COMPONENT" },
+        allowAccess,
+      );
+      assert.equal(componentsRes.nodes.length, 2);
+      const dashboardNode = componentsRes.nodes.find((n) => n.name === "Dashboard");
+      const badgeNode = componentsRes.nodes.find((n) => n.name === "Badge");
+      assert.ok(dashboardNode);
+      assert.ok(badgeNode);
+
+      const focused = await getDependencyGraphForWorkspace(
+        ownerId,
+        workspaceId,
+        repo.id,
+        { focusNodeId: dashboardNode.id, direction: "outgoing", depth: 1 },
+        allowAccess,
+      );
+      const jsxEdge = focused.edges.find((e) => e.targetNodeId === badgeNode.id && e.type === "REFERENCES");
+      assert.ok(jsxEdge);
+      assert.equal(jsxEdge.confidence, "confirmed");
+      assert.equal(jsxEdge.resolutionStatus, "resolved");
+      assert.equal(jsxEdge.evidenceSites.length, 2);
+      assert.equal(jsxEdge.sourceFilePath, "src/Dashboard.tsx");
+
+      // Cross-workspace query must fail closed with 404
+      await assert.rejects(
+        () => getDependencyGraphForWorkspace(ownerId, `other_${workspaceId}`, repo.id, {}, allowAccess),
+        (err: unknown) => err instanceof ServiceError && err.statusCode === 404,
+      );
+    } finally {
+      await fs.rm(fixtureDir, { recursive: true, force: true });
+    }
+  });
+
+  it("15. supports cursor pagination, certainty filters, focus truncation (>400 edges), and >=1500/2500 graph queries", async () => {
+    const repo = await createTestRepo("dep-graph-scale-" + suffix);
+    const snapshotStore = new LocalFilesystemSnapshotStore(snapDir);
+    const mockRemoteRepo = {
+      externalId: repo.externalId ?? "1",
+      owner: repo.owner,
+      name: repo.name,
+      fullName: repo.fullName,
+      description: null,
+      visibility: "PUBLIC" as const,
+      defaultBranch: "main",
+      url: `https://github.com/${repo.fullName}`,
+    };
+    const allowAccess = {
+      skipCache: true,
+      getAccessToken: async () => "token",
+      githubClient: {
+        listAccessibleRepositories: async () => { throw new Error("unused"); },
+        getRepositoryByFullName: async () => mockRemoteRepo,
+        getRepositoryById: async () => mockRemoteRepo,
+      },
+    };
+
+    const nodeCount = 1520;
+    const nodes: ParsedGraphNode[] = Array.from({ length: nodeCount }, (_, idx) => ({
+      externalKey: `src/file-${idx}.ts`,
+      kind: "FILE" as const,
+      name: `file-${idx}.ts`,
+      qualifiedName: `src/file-${idx}.ts`,
+      filePath: `src/file-${idx}.ts`,
+      language: "typescript",
+      startLine: 1,
+      endLine: 10,
+      startColumn: 1,
+      endColumn: 1,
+      signature: null,
+      contentHash: `hash-${idx}`,
+      metadata: null,
+    }));
+
+    const edges: ParsedGraphEdge[] = [];
+    // 410 outgoing edges from node 0 (mixed confirmed/possible)
+    for (let i = 1; i <= 410; i++) {
+      edges.push({
+        sourceExternalKey: nodes[0]!.externalKey,
+        targetExternalKey: nodes[i]!.externalKey,
+        type: "IMPORTS" as const,
+        metadata: {
+          confidence: i % 2 === 0 ? "confirmed" : "possible",
+          resolutionStatus: "resolved",
+          sourceFilePath: nodes[0]!.filePath,
+          sourceLine: i,
+        },
+      });
+    }
+    // Remaining edges across other nodes to exceed 2,500 total edges
+    for (let i = 411; i < nodeCount; i++) {
+      edges.push({
+        sourceExternalKey: nodes[i - 1]!.externalKey,
+        targetExternalKey: nodes[i]!.externalKey,
+        type: "IMPORTS" as const,
+        metadata: {
+          confidence: "confirmed",
+          resolutionStatus: "resolved",
+          sourceFilePath: nodes[i - 1]!.filePath,
+          sourceLine: 1,
+        },
+      });
+      edges.push({
+        sourceExternalKey: nodes[i]!.externalKey,
+        targetExternalKey: nodes[(i + 7) % nodeCount]!.externalKey,
+        type: "CALLS" as const,
+        metadata: {
+          confidence: "inferred",
+          resolutionStatus: "resolved",
+          sourceFilePath: nodes[i]!.filePath,
+          sourceLine: 2,
+        },
+      });
+    }
+
+    assert.ok(nodes.length >= 1500);
+    assert.ok(edges.length >= 2500);
+
+    const indexed = await indexWorkspaceRepository(
+      ownerId,
+      workspaceId,
+      repo.id,
+      {},
+      {
+        snapshotStore,
+        checkoutSource: { type: "local", localPath: "/unused" },
+        checkoutAndParse: async () => ({
+          metadata: {
+            commitSha: "c".repeat(40),
+            branch: "main",
+            requestedRef: "main",
+            isDetachedHead: false,
+            message: "Synthetic scale test",
+            authorName: "PG Integration",
+            authorEmail: "pg@repotapestry.local",
+            committedAt: new Date("2026-12-11T12:00:00.000Z"),
+            rootDir: "/tmp/synthetic",
+          },
+          discoveredFileCount: nodeCount,
+          skippedFiles: [],
+          truncated: false,
+          diagnostics: [],
+          files: [],
+          graph: {
+            nodes,
+            edges,
+            stats: {
+              nodeCount: nodes.length,
+              edgeCount: edges.length,
+              deduplicatedNodeCount: 0,
+              deduplicatedEdgeCount: 0,
+              droppedDanglingEdgeCount: 0,
+            },
+          },
+        }),
+      },
+    );
+    assert.equal(indexed.status, "INDEXED");
+
+    const page1 = await getDependencyGraphForWorkspace(
+      ownerId,
+      workspaceId,
+      repo.id,
+      { limit: 100 },
+      allowAccess,
+    );
+    assert.equal(page1.summary.totalNodes, nodeCount);
+    assert.ok(page1.summary.totalEdges >= 2500);
+    assert.equal(page1.nodes.length, 100);
+    assert.ok(page1.nextCursor);
+
+    const page2 = await getDependencyGraphForWorkspace(
+      ownerId,
+      workspaceId,
+      repo.id,
+      { limit: 100, cursor: page1.nextCursor! },
+      allowAccess,
+    );
+    assert.equal(page2.nodes.length, 100);
+    assert.notEqual(page1.nodes[0]!.id, page2.nodes[0]!.id);
+
+    const rootNode = page1.nodes.find((n) => n.externalKey === "src/file-0.ts");
+    assert.ok(rootNode);
+
+    const focusedFiltered = await getDependencyGraphForWorkspace(
+      ownerId,
+      workspaceId,
+      repo.id,
+      {
+        focusNodeId: rootNode.id,
+        direction: "outgoing",
+        depth: 1,
+        confidence: "confirmed",
+        resolutionStatus: "resolved",
+      },
+      allowAccess,
+    );
+    assert.equal(focusedFiltered.summary.truncated, true);
+    assert.ok(focusedFiltered.edges.every((e) => e.confidence === "confirmed" && e.resolutionStatus === "resolved"));
   });
 });

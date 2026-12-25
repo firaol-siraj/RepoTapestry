@@ -5,6 +5,40 @@ import type {
   SourceDiscoveryTruncationReason,
 } from "@/lib/parsing/source-discovery-service";
 
+export type EdgeConfidence = "confirmed" | "inferred" | "possible";
+export type LegacyEdgeConfidence = EdgeConfidence | "verified";
+export type ResolutionStatus = "resolved" | "unresolved";
+
+export interface GraphEvidenceSite {
+  readonly filePath: string;
+  readonly line: number | null;
+  readonly confidence?: EdgeConfidence;
+  readonly resolutionStatus?: ResolutionStatus;
+}
+
+export interface GraphEdgeMetadata extends Record<string, unknown> {
+  readonly confidence?: LegacyEdgeConfidence;
+  readonly resolutionStatus?: ResolutionStatus;
+  readonly sourceFilePath?: string | null;
+  readonly sourceLine?: number | null;
+  readonly evidenceSites?: readonly GraphEvidenceSite[];
+  readonly evidenceTruncated?: boolean;
+}
+
+export function normalizeEdgeConfidence(
+  raw: unknown,
+  fallback: EdgeConfidence = "confirmed",
+  resolutionStatus?: ResolutionStatus,
+): EdgeConfidence {
+  if (raw === "confirmed" || raw === "inferred" || raw === "possible") {
+    return raw;
+  }
+  if (raw === "verified") {
+    return resolutionStatus === "unresolved" ? "possible" : "confirmed";
+  }
+  return fallback;
+}
+
 export interface ParsedGraphNode {
   readonly externalKey: string;
   readonly kind: GraphNodeKind;

@@ -298,8 +298,9 @@ export function buildModuleArchitectureGraph(
     if (srcMod === dstMod) continue;
 
     const key = `${srcMod}->${dstMod}`;
+    const rawConfidence = edge.metadata?.confidence;
     const confidence: EdgeConfidence =
-      edge.metadata && edge.metadata.confidence === "inferred" ? "inferred" : "verified";
+      rawConfidence === "inferred" || rawConfidence === "possible" ? "inferred" : "verified";
 
     const evPath =
       edge.metadata && typeof edge.metadata.sourceFilePath === "string"
