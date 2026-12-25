@@ -84,6 +84,7 @@ enum GraphNodeKind {
   MODULE
   NAMESPACE
   CLASS
+  COMPONENT
   INTERFACE
   STRUCT
   ENUM

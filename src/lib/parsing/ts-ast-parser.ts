@@ -5,9 +5,11 @@ import { setImmediate } from "node:timers/promises";
 import ts from "typescript";
 import type { GraphNodeKind } from "@/generated/prisma/enums";
 import type {
+  EdgeConfidence,
   ParsedFileDiagnostic,
   ParsedGraphEdge,
   ParsedGraphNode,
+  ResolutionStatus,
 } from "@/lib/parsing/graph-types";
 import type { DiscoveredSourceFile } from "@/lib/parsing/source-discovery-service";
 import { isCancellationError, throwIfAborted } from "@/lib/services/errors";
@@ -257,6 +259,89 @@ function hasModifier(
   }
   const modifiers = ts.getModifiers(node);
   return Boolean(modifiers?.some((m) => m.kind === kind));
+}
+
+function isJsxNode(node: ts.Node | undefined): boolean {
+  if (!node) return false;
+  if (
+    ts.isJsxElement(node) ||
+    ts.isJsxSelfClosingElement(node) ||
+    ts.isJsxFragment(node)
+  ) {
+    return true;
+  }
+  if (ts.isParenthesizedExpression(node)) {
+    return isJsxNode(node.expression);
+  }
+  if (ts.isConditionalExpression(node)) {
+    return isJsxNode(node.whenTrue) || isJsxNode(node.whenFalse);
+  }
+  if (ts.isBinaryExpression(node) && (
+    node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+    node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+    node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+  )) {
+    return isJsxNode(node.right) || isJsxNode(node.left);
+  }
+  return false;
+}
+
+function containsJsxReturn(body: ts.Node | undefined): boolean {
+  if (!body) return false;
+  if (!ts.isBlock(body)) {
+    return isJsxNode(body);
+  }
+  const stack: ts.Node[] = [body];
+  let visited = 0;
+  while (stack.length > 0 && visited < 2_000) {
+    const current = stack.pop()!;
+    visited += 1;
+    if (ts.isReturnStatement(current) && isJsxNode(current.expression)) {
+      return true;
+    }
+    if (current !== body && (ts.isFunctionLike(current) || ts.isClassLike(current))) {
+      continue;
+    }
+    ts.forEachChild(current, (child) => {
+      stack.push(child);
+    });
+  }
+  return false;
+}
+
+function isComponentIdentifierName(name: string | undefined, isDefault = false): boolean {
+  if (!name) return isDefault;
+  if (isDefault && name === "default") return true;
+  return /^[A-Z][A-Za-z0-9_]*$/.test(name);
+}
+
+function isReactComponentClass(stmt: ts.ClassDeclaration | ts.ClassExpression): boolean {
+  const heritage = stmt.heritageClauses ?? [];
+  for (const clause of heritage) {
+    if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+    for (const typeExpr of clause.types) {
+      const exprText = typeExpr.expression.getText();
+      if (
+        exprText === "Component" ||
+        exprText === "PureComponent" ||
+        exprText === "React.Component" ||
+        exprText === "React.PureComponent"
+      ) {
+        return true;
+      }
+    }
+  }
+  for (const member of stmt.members) {
+    if (
+      ts.isMethodDeclaration(member) &&
+      ts.isIdentifier(member.name) &&
+      member.name.text === "render" &&
+      containsJsxReturn(member.body)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function getRuntimeFunctionLike(node: ts.Node): ts.FunctionLikeDeclaration | null {
@@ -616,7 +701,12 @@ export async function parseTypeScriptFiles(
           sourceExternalKey: params.parentExternalKey,
           targetExternalKey: externalKey,
           type: "CONTAINS",
-          metadata: null,
+          metadata: {
+            sourceFilePath: file.relativePath,
+            sourceLine: span.startLine,
+            confidence: "confirmed" satisfies EdgeConfidence,
+            resolutionStatus: "resolved" satisfies ResolutionStatus,
+          },
         });
 
         if (params.parentExternalKey === file.relativePath) {
@@ -630,8 +720,11 @@ export async function parseTypeScriptFiles(
               type: "EXPORTS",
               metadata: {
                 exportedName,
+                sourceFilePath: file.relativePath,
                 sourceLine: span.startLine,
                 default: params.isDefault,
+                confidence: "confirmed" satisfies EdgeConfidence,
+                resolutionStatus: "resolved" satisfies ResolutionStatus,
               },
             });
           }
@@ -728,8 +821,9 @@ export async function parseTypeScriptFiles(
         const specifier = firstArgument.text;
         moduleKinds.add("commonjs");
         const resolved = resolveImportTarget(file.relativePath, specifier, knownFilePaths, options);
-        if (resolved.isExternal) ensureExternalModuleNode(resolved.externalKey, specifier);
+        if (resolved.filePath === null) ensureExternalModuleNode(resolved.externalKey, specifier);
         recordFileImport({ specifier, resolvedTarget: resolved.externalKey, isExternal: resolved.isExternal });
+        const unresolvedImport = resolved.externalKey.startsWith("unresolved::");
         edges.push({
           sourceExternalKey: file.relativePath,
           targetExternalKey: resolved.externalKey,
@@ -739,7 +833,8 @@ export async function parseTypeScriptFiles(
             commonJs: true,
             sourceFilePath: file.relativePath,
             sourceLine: getLineSpan(sourceFile, decl).startLine,
-            confidence: "verified",
+            confidence: (unresolvedImport ? "possible" : "confirmed") satisfies EdgeConfidence,
+            resolutionStatus: (unresolvedImport ? "unresolved" : "resolved") satisfies ResolutionStatus,
           },
         });
         fileIndex.importsByLocalName.set(name, {
@@ -843,6 +938,126 @@ export async function parseTypeScriptFiles(
         return false;
       }
 
+      function registerClassMembers(
+        classNode: ts.ClassDeclaration | ts.ClassExpression,
+        classKey: string,
+        qualifiedName: string,
+      ) {
+        const methodMap = new Map<string, string[]>();
+        fileIndex.classMethodsByClassKey.set(classKey, methodMap);
+
+        if (classNode.heritageClauses) {
+          for (const clause of classNode.heritageClauses) {
+            pendingHeritage.push({
+              filePath: file.relativePath,
+              sourceKey: classKey,
+              clause,
+            });
+          }
+        }
+
+        for (const member of classNode.members) {
+          if (ts.isConstructorDeclaration(member)) {
+            const methodKey = addDeclarationNode({
+              kind: "METHOD",
+              name: "constructor",
+              qualifiedName: `${qualifiedName}.constructor`,
+              parentExternalKey: classKey,
+              astNode: member,
+              isExported: false,
+              isDefault: false,
+              extraMeta: { constructor: true, hasImplementation: Boolean(member.body) },
+            });
+            addKeyToNameMap(methodMap, "constructor", methodKey);
+            if (member.body) {
+              pendingBodies.push({
+                filePath: file.relativePath,
+                ownerExternalKey: methodKey,
+                ownerClassKey: classKey,
+                node: member.body,
+                sourceFile,
+              });
+            }
+            pendingTypeRefs.push({ filePath: file.relativePath, sourceKey: methodKey, node: member });
+          } else if (
+            ts.isMethodDeclaration(member) ||
+            ts.isGetAccessorDeclaration(member) ||
+            ts.isSetAccessorDeclaration(member)
+          ) {
+            const memberName = getPropertyNameText(member.name, sourceFile);
+            if (!memberName) continue;
+            const memberQualified = `${qualifiedName}.${memberName}`;
+            const methodKey = addDeclarationNode({
+              kind: "METHOD",
+              name: memberName,
+              qualifiedName: memberQualified,
+              parentExternalKey: classKey,
+              astNode: member,
+              isExported: false,
+              isDefault: false,
+              extraMeta: {
+                static: hasModifier(member, ts.SyntaxKind.StaticKeyword),
+                async: hasModifier(member, ts.SyntaxKind.AsyncKeyword),
+                hasImplementation: Boolean(member.body),
+              },
+            });
+            addKeyToNameMap(methodMap, memberName, methodKey);
+
+            if (member.body) {
+              pendingBodies.push({
+                filePath: file.relativePath,
+                ownerExternalKey: methodKey,
+                ownerClassKey: classKey,
+                node: member.body,
+                sourceFile,
+              });
+            }
+            pendingTypeRefs.push({
+              filePath: file.relativePath,
+              sourceKey: methodKey,
+              node: member,
+            });
+          } else if (ts.isPropertyDeclaration(member)) {
+            const propName = getPropertyNameText(member.name, sourceFile);
+            if (!propName) continue;
+            const callableInitializer = member.initializer &&
+              (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer));
+            const propKey = addDeclarationNode({
+              kind: callableInitializer ? "METHOD" : "PROPERTY",
+              name: propName,
+              qualifiedName: `${qualifiedName}.${propName}`,
+              parentExternalKey: classKey,
+              astNode: member,
+              isExported: false,
+              isDefault: false,
+              extraMeta: callableInitializer ? { functionProperty: true, static: hasModifier(member, ts.SyntaxKind.StaticKeyword), hasImplementation: true } : undefined,
+            });
+            if (callableInitializer) {
+              addKeyToNameMap(methodMap, propName, propKey);
+              pendingBodies.push({ filePath: file.relativePath, ownerExternalKey: propKey, ownerClassKey: classKey, node: member.initializer!, sourceFile });
+            }
+            pendingTypeRefs.push({
+              filePath: file.relativePath,
+              sourceKey: propKey,
+              node: member,
+            });
+          }
+        }
+        if (!methodMap.has("constructor")) {
+          const implicitConstructorKey = addDeclarationNode({
+            kind: "METHOD",
+            name: "constructor",
+            qualifiedName: `${qualifiedName}.constructor`,
+            parentExternalKey: classKey,
+            astNode: classNode,
+            isExported: false,
+            isDefault: false,
+            extraMeta: { constructor: true, implicit: true, hasImplementation: true },
+          });
+          addKeyToNameMap(methodMap, "constructor", implicitConstructorKey);
+        }
+      }
+
       function visitStatements(
         container: ts.Node,
         parentExternalKey: string,
@@ -861,7 +1076,7 @@ export async function parseTypeScriptFiles(
               options,
             );
 
-            if (resolved.isExternal) {
+            if (resolved.filePath === null) {
               ensureExternalModuleNode(resolved.externalKey, specifier);
             }
 
@@ -871,6 +1086,7 @@ export async function parseTypeScriptFiles(
               isExternal: resolved.isExternal,
             });
 
+            const unresolvedImport = resolved.externalKey.startsWith("unresolved::");
             edges.push({
               sourceExternalKey: file.relativePath,
               targetExternalKey: resolved.externalKey,
@@ -880,7 +1096,8 @@ export async function parseTypeScriptFiles(
                 isTypeOnly: stmt.importClause?.isTypeOnly ?? false,
                 sourceFilePath: file.relativePath,
                 sourceLine: getLineSpan(sourceFile, stmt).startLine,
-                confidence: "verified",
+                confidence: (unresolvedImport ? "possible" : "confirmed") satisfies EdgeConfidence,
+                resolutionStatus: (unresolvedImport ? "unresolved" : "resolved") satisfies ResolutionStatus,
               },
             });
 
@@ -926,13 +1143,21 @@ export async function parseTypeScriptFiles(
             const specifier = expression.text;
             moduleKinds.add("commonjs");
             const resolved = resolveImportTarget(file.relativePath, specifier, knownFilePaths, options);
-            if (resolved.isExternal) ensureExternalModuleNode(resolved.externalKey, specifier);
+            if (resolved.filePath === null) ensureExternalModuleNode(resolved.externalKey, specifier);
             recordFileImport({ specifier, resolvedTarget: resolved.externalKey, isExternal: resolved.isExternal });
+            const unresolvedImport = resolved.externalKey.startsWith("unresolved::");
             edges.push({
               sourceExternalKey: file.relativePath,
               targetExternalKey: resolved.externalKey,
               type: "IMPORTS",
-              metadata: { specifier, commonJs: true, sourceFilePath: file.relativePath, sourceLine: getLineSpan(sourceFile, stmt).startLine, confidence: "verified" },
+              metadata: {
+                specifier,
+                commonJs: true,
+                sourceFilePath: file.relativePath,
+                sourceLine: getLineSpan(sourceFile, stmt).startLine,
+                confidence: (unresolvedImport ? "possible" : "confirmed") satisfies EdgeConfidence,
+                resolutionStatus: (unresolvedImport ? "unresolved" : "resolved") satisfies ResolutionStatus,
+              },
             });
             fileIndex.importsByLocalName.set(stmt.name.text, {
               localName: stmt.name.text,
@@ -954,9 +1179,10 @@ export async function parseTypeScriptFiles(
                 knownFilePaths,
                 options,
               );
-              if (resolved.isExternal) {
+              if (resolved.filePath === null) {
                 ensureExternalModuleNode(resolved.externalKey, specifier);
               }
+              const unresolvedImport = resolved.externalKey.startsWith("unresolved::");
               edges.push({
                 sourceExternalKey: file.relativePath,
                 targetExternalKey: resolved.externalKey,
@@ -966,7 +1192,8 @@ export async function parseTypeScriptFiles(
                   reExport: true,
                   sourceFilePath: file.relativePath,
                   sourceLine: getLineSpan(sourceFile, stmt).startLine,
-                  confidence: "verified",
+                  confidence: (unresolvedImport ? "possible" : "confirmed") satisfies EdgeConfidence,
+                  resolutionStatus: (unresolvedImport ? "unresolved" : "resolved") satisfies ResolutionStatus,
                 },
               });
               const sourceLine = getLineSpan(sourceFile, stmt).startLine;
@@ -1032,15 +1259,20 @@ export async function parseTypeScriptFiles(
               });
             } else if (ts.isArrowFunction(stmt.expression) || ts.isFunctionExpression(stmt.expression)) {
               const name = "default";
+              const isComponent = (file.extension === ".tsx" || file.extension === ".jsx") && containsJsxReturn(stmt.expression.body);
               const key = addDeclarationNode({
-                kind: "FUNCTION",
+                kind: isComponent ? "COMPONENT" : "FUNCTION",
                 name,
                 qualifiedName: name,
                 parentExternalKey: file.relativePath,
                 astNode: stmt.expression,
                 isExported: true,
                 isDefault: true,
-                extraMeta: { anonymous: true, hasImplementation: true },
+                extraMeta: {
+                  anonymous: true,
+                  hasImplementation: true,
+                  ...(isComponent ? { component: true } : {}),
+                },
               });
               defaultExportKey = key;
               if (stmt.expression.body) {
@@ -1055,16 +1287,21 @@ export async function parseTypeScriptFiles(
               pendingTypeRefs.push({ filePath: file.relativePath, sourceKey: key, node: stmt.expression });
             } else if (ts.isClassExpression(stmt.expression)) {
               const name = stmt.expression.name?.text ?? "default";
+              const isComponent = isComponentIdentifierName(stmt.expression.name?.text, true) && isReactComponentClass(stmt.expression);
               const key = addDeclarationNode({
-                kind: "CLASS",
+                kind: isComponent ? "COMPONENT" : "CLASS",
                 name,
                 qualifiedName: name,
                 parentExternalKey: file.relativePath,
                 astNode: stmt.expression,
                 isExported: true,
                 isDefault: true,
-                extraMeta: { anonymous: !stmt.expression.name },
+                extraMeta: {
+                  anonymous: !stmt.expression.name,
+                  ...(isComponent ? { component: true } : {}),
+                },
               });
+              registerClassMembers(stmt.expression, key, name);
               defaultExportKey = key;
             }
             return;
@@ -1078,9 +1315,10 @@ export async function parseTypeScriptFiles(
             const qualifiedName = parentQualifiedName
               ? `${parentQualifiedName}.${name}`
               : name;
+            const isComponent = isComponentIdentifierName(stmt.name?.text, isDefault) && isReactComponentClass(stmt);
 
             const classKey = addDeclarationNode({
-              kind: "CLASS",
+              kind: isComponent ? "COMPONENT" : "CLASS",
               name,
               qualifiedName,
               parentExternalKey,
@@ -1090,122 +1328,11 @@ export async function parseTypeScriptFiles(
               extraMeta: {
                 abstract: hasModifier(stmt, ts.SyntaxKind.AbstractKeyword),
                 ...(!stmt.name ? { anonymous: true } : {}),
+                ...(isComponent ? { component: true } : {}),
               },
             });
 
-            const methodMap = new Map<string, string[]>();
-            fileIndex.classMethodsByClassKey.set(classKey, methodMap);
-
-            if (stmt.heritageClauses) {
-              for (const clause of stmt.heritageClauses) {
-                pendingHeritage.push({
-                  filePath: file.relativePath,
-                  sourceKey: classKey,
-                  clause,
-                });
-              }
-            }
-
-            for (const member of stmt.members) {
-              if (ts.isConstructorDeclaration(member)) {
-                const methodKey = addDeclarationNode({
-                  kind: "METHOD",
-                  name: "constructor",
-                  qualifiedName: `${qualifiedName}.constructor`,
-                  parentExternalKey: classKey,
-                  astNode: member,
-                  isExported: false,
-                  isDefault: false,
-                  extraMeta: { constructor: true, hasImplementation: Boolean(member.body) },
-                });
-                addKeyToNameMap(methodMap, "constructor", methodKey);
-                if (member.body) {
-                  pendingBodies.push({
-                    filePath: file.relativePath,
-                    ownerExternalKey: methodKey,
-                    ownerClassKey: classKey,
-                    node: member.body,
-                    sourceFile,
-                  });
-                }
-                pendingTypeRefs.push({ filePath: file.relativePath, sourceKey: methodKey, node: member });
-              } else if (
-                ts.isMethodDeclaration(member) ||
-                ts.isGetAccessorDeclaration(member) ||
-                ts.isSetAccessorDeclaration(member)
-              ) {
-                const memberName = getPropertyNameText(member.name, sourceFile);
-                if (!memberName) continue;
-                const memberQualified = `${qualifiedName}.${memberName}`;
-                const methodKey = addDeclarationNode({
-                  kind: "METHOD",
-                  name: memberName,
-                  qualifiedName: memberQualified,
-                  parentExternalKey: classKey,
-                  astNode: member,
-                  isExported: false,
-                  isDefault: false,
-                  extraMeta: {
-                    static: hasModifier(member, ts.SyntaxKind.StaticKeyword),
-                    async: hasModifier(member, ts.SyntaxKind.AsyncKeyword),
-                    hasImplementation: Boolean(member.body),
-                  },
-                });
-                addKeyToNameMap(methodMap, memberName, methodKey);
-
-                if (member.body) {
-                  pendingBodies.push({
-                    filePath: file.relativePath,
-                    ownerExternalKey: methodKey,
-                    ownerClassKey: classKey,
-                    node: member.body,
-                    sourceFile,
-                  });
-                }
-                pendingTypeRefs.push({
-                  filePath: file.relativePath,
-                  sourceKey: methodKey,
-                  node: member,
-                });
-              } else if (ts.isPropertyDeclaration(member)) {
-                const propName = getPropertyNameText(member.name, sourceFile);
-                if (!propName) continue;
-                const callableInitializer = member.initializer &&
-                  (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer));
-                const propKey = addDeclarationNode({
-                  kind: callableInitializer ? "METHOD" : "PROPERTY",
-                  name: propName,
-                  qualifiedName: `${qualifiedName}.${propName}`,
-                  parentExternalKey: classKey,
-                  astNode: member,
-                  isExported: false,
-                  isDefault: false,
-                  extraMeta: callableInitializer ? { functionProperty: true, static: hasModifier(member, ts.SyntaxKind.StaticKeyword), hasImplementation: true } : undefined,
-                });
-                if (callableInitializer) {
-                  addKeyToNameMap(methodMap, propName, propKey);
-                  pendingBodies.push({ filePath: file.relativePath, ownerExternalKey: propKey, ownerClassKey: classKey, node: member.initializer!, sourceFile });
-                }
-                pendingTypeRefs.push({
-                  filePath: file.relativePath,
-                  sourceKey: propKey,
-                  node: member,
-                });
-              }
-            }
-            if (!methodMap.has("constructor")) {
-              const implicitConstructorKey = addDeclarationNode({
-                kind: "METHOD",
-                name: "constructor",
-                qualifiedName: `${qualifiedName}.constructor`,
-                parentExternalKey: classKey,
-                astNode: stmt,
-                isExported: false,
-                isDefault: false,
-                extraMeta: { constructor: true, implicit: true, hasImplementation: true },
-              });
-              addKeyToNameMap(methodMap, "constructor", implicitConstructorKey);
-            }
+            registerClassMembers(stmt, classKey, qualifiedName);
             return;
           }
 
@@ -1319,8 +1446,12 @@ export async function parseTypeScriptFiles(
             const qualifiedName = parentQualifiedName
               ? `${parentQualifiedName}.${name}`
               : name;
+            const isComponent =
+              (file.extension === ".tsx" || file.extension === ".jsx") &&
+              isComponentIdentifierName(stmt.name?.text, isDefault) &&
+              containsJsxReturn(stmt.body);
             const fnKey = addDeclarationNode({
-              kind: "FUNCTION",
+              kind: isComponent ? "COMPONENT" : "FUNCTION",
               name,
               qualifiedName,
               parentExternalKey,
@@ -1330,6 +1461,7 @@ export async function parseTypeScriptFiles(
               extraMeta: {
                 async: hasModifier(stmt, ts.SyntaxKind.AsyncKeyword),
                 ...(!stmt.name ? { anonymous: true } : {}),
+                ...(isComponent ? { component: true } : {}),
               },
             });
 
@@ -1390,11 +1522,19 @@ export async function parseTypeScriptFiles(
                 const directBinding = bindings.length === 1 && ts.isIdentifier(decl.name);
                 const isFnInitializer = directBinding && decl.initializer !== undefined &&
                   (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer));
-                const kind: GraphNodeKind = isFnInitializer
-                  ? "FUNCTION"
-                  : isConst
-                    ? "CONSTANT"
-                    : "VARIABLE";
+                const isComponent =
+                  isFnInitializer &&
+                  decl.initializer !== undefined &&
+                  (file.extension === ".tsx" || file.extension === ".jsx") &&
+                  isComponentIdentifierName(name, false) &&
+                  containsJsxReturn((decl.initializer as ts.ArrowFunction | ts.FunctionExpression).body);
+                const kind: GraphNodeKind = isComponent
+                  ? "COMPONENT"
+                  : isFnInitializer
+                    ? "FUNCTION"
+                    : isConst
+                      ? "CONSTANT"
+                      : "VARIABLE";
                 const varKey = addDeclarationNode({
                   kind,
                   name,
@@ -1407,6 +1547,7 @@ export async function parseTypeScriptFiles(
                     ...(isFnInitializer && decl.initializer
                       ? { async: hasModifier(decl.initializer, ts.SyntaxKind.AsyncKeyword), hasImplementation: true }
                       : {}),
+                    ...(isComponent ? { component: true } : {}),
                     ...(binding.bindingPath.length ? { destructured: true, bindingPath: binding.bindingPath } : {}),
                   },
                 });
@@ -1509,23 +1650,23 @@ export async function parseTypeScriptFiles(
 
   const classBaseTargets = new Map<string, string>();
 
-  function resolveSymbolKey(
+  function resolveSymbolTarget(
     filePath: string,
     symbolName: string,
     scopeKey?: string,
-  ): string | null {
+  ): { readonly key: string; readonly confidence: EdgeConfidence } | null {
     const fileIndex = fileIndexMap.get(filePath);
     if (!fileIndex) return null;
 
     let currentScope = scopeKey;
     while (currentScope && currentScope !== filePath) {
       const nested = chooseStaticTarget(fileIndex.nestedByParent.get(currentScope)?.get(symbolName), nodes);
-      if (nested) return nested;
+      if (nested) return { key: nested, confidence: "confirmed" };
       currentScope = parentBySymbolKey.get(currentScope);
     }
 
     const localKey = chooseStaticTarget(fileIndex.topLevelByName.get(symbolName), nodes);
-    if (localKey) return localKey;
+    if (localKey) return { key: localKey, confidence: "confirmed" };
 
     const imported = fileIndex.importsByLocalName.get(symbolName);
     if (!imported || !imported.targetFilePath) return null;
@@ -1534,18 +1675,116 @@ export async function parseTypeScriptFiles(
     if (!targetFile) return null;
 
     if (imported.importedName === "default") {
-      return targetFile.defaultExportKey ?? chooseStaticTarget(targetFile.exportedByName.get("default"), nodes);
+      const key = targetFile.defaultExportKey ?? chooseStaticTarget(targetFile.exportedByName.get("default"), nodes);
+      if (!key) return null;
+      const targetNode = graphNodeByKey.get(key);
+      const viaBarrel = targetNode !== undefined && targetNode.filePath !== imported.targetFilePath;
+      return { key, confidence: viaBarrel ? "inferred" : "confirmed" };
     }
 
     if (imported.importedName === "*") {
-      return imported.commonJs
-        ? targetFile.defaultExportKey ?? chooseStaticTarget(targetFile.exportedByName.get("default"), nodes)
-        : null;
+      if (!imported.commonJs) return null;
+      const key = targetFile.defaultExportKey ?? chooseStaticTarget(targetFile.exportedByName.get("default"), nodes);
+      if (!key) return null;
+      const targetNode = graphNodeByKey.get(key);
+      const viaBarrel = targetNode !== undefined && targetNode.filePath !== imported.targetFilePath;
+      return { key, confidence: viaBarrel ? "inferred" : "confirmed" };
     }
 
     const namespaceTarget = targetFile.namespaceExports.get(imported.importedName);
-    if (namespaceTarget) return namespaceTarget;
-    return chooseStaticTarget(targetFile.exportedByName.get(imported.importedName), nodes);
+    if (namespaceTarget) return { key: namespaceTarget, confidence: "inferred" };
+    const key = chooseStaticTarget(targetFile.exportedByName.get(imported.importedName), nodes);
+    if (!key) return null;
+    const targetNode = graphNodeByKey.get(key);
+    const viaBarrel = targetNode !== undefined && targetNode.filePath !== imported.targetFilePath;
+    return { key, confidence: viaBarrel ? "inferred" : "confirmed" };
+  }
+
+  function resolveSymbolKey(
+    filePath: string,
+    symbolName: string,
+    scopeKey?: string,
+  ): string | null {
+    return resolveSymbolTarget(filePath, symbolName, scopeKey)?.key ?? null;
+  }
+
+  function resolvePropertyCallTarget(
+    filePath: string,
+    receiver: ts.Expression,
+    memberName: string,
+    ownerClassKey: string | null,
+    scopeKey?: string,
+    ownerObjectKey?: string,
+  ): { readonly key: string; readonly confidence: EdgeConfidence } | null {
+    const fileIndex = fileIndexMap.get(filePath);
+    if (!fileIndex) return null;
+    if (receiver.kind === ts.SyntaxKind.ThisKeyword && ownerClassKey) {
+      let classKey: string | undefined = ownerClassKey;
+      while (classKey) {
+        const method = chooseStaticTarget(fileIndex.classMethodsByClassKey.get(classKey)?.get(memberName), nodes);
+        if (method) return { key: method, confidence: "confirmed" };
+        classKey = classBaseTargets.get(classKey);
+      }
+      return null;
+    }
+    if (receiver.kind === ts.SyntaxKind.SuperKeyword && ownerClassKey) {
+      let baseClassKey = classBaseTargets.get(ownerClassKey);
+      while (baseClassKey) {
+        const method = chooseStaticTarget(fileIndex.classMethodsByClassKey.get(baseClassKey)?.get(memberName), nodes);
+        if (method) return { key: method, confidence: "confirmed" };
+        baseClassKey = classBaseTargets.get(baseClassKey);
+      }
+      return null;
+    }
+    if (receiver.kind === ts.SyntaxKind.ThisKeyword && ownerObjectKey) {
+      const key = chooseStaticTarget(fileIndex.objectMethodsByObjectKey.get(ownerObjectKey)?.get(memberName), nodes);
+      return key ? { key, confidence: "confirmed" } : null;
+    }
+
+    if (ts.isIdentifier(receiver)) {
+      const namespaceBinding = fileIndex.importsByLocalName.get(receiver.text);
+      if (namespaceBinding?.targetFilePath) {
+        if (namespaceBinding.importedName === "*") {
+          const namespaceFile = fileIndexMap.get(namespaceBinding.targetFilePath);
+          const key = chooseStaticTarget(namespaceFile?.exportedByName.get(memberName), nodes);
+          if (!key) return null;
+          const targetNode = graphNodeByKey.get(key);
+          const viaBarrel = targetNode !== undefined && targetNode.filePath !== namespaceBinding.targetFilePath;
+          return { key, confidence: viaBarrel ? "inferred" : "confirmed" };
+        }
+        const importedTargetFile = fileIndexMap.get(namespaceBinding.targetFilePath);
+        const namespacePath = importedTargetFile?.namespaceExports.get(namespaceBinding.importedName);
+        const key = namespacePath
+          ? chooseStaticTarget(fileIndexMap.get(namespacePath)?.exportedByName.get(memberName), nodes)
+          : null;
+        return key ? { key, confidence: "inferred" } : null;
+      }
+    }
+
+    let usedPropertyChain = false;
+    const getReceiverKey = (expression: ts.Expression): string | null => {
+      if (ts.isIdentifier(expression)) return resolveSymbolKey(filePath, expression.text, scopeKey);
+      if (ts.isPropertyAccessExpression(expression)) {
+        usedPropertyChain = true;
+        const parentKey = getReceiverKey(expression.expression);
+        return parentKey ? fileIndex.objectPropertiesByObjectKey.get(parentKey)?.get(expression.name.text) ?? null : null;
+      }
+      return null;
+    };
+    const receiverKey = getReceiverKey(receiver);
+    if (!receiverKey) return null;
+    const objectMethod = chooseStaticTarget(fileIndex.objectMethodsByObjectKey.get(receiverKey)?.get(memberName), nodes);
+    if (objectMethod) {
+      return { key: objectMethod, confidence: usedPropertyChain ? "inferred" : "confirmed" };
+    }
+    const inferredClassKey = fileIndex.classInstanceClassKeys?.get(receiverKey);
+    const classKey = inferredClassKey ?? receiverKey;
+    const methodKey = chooseStaticTarget(fileIndex.classMethodsByClassKey.get(classKey)?.get(memberName), nodes);
+    if (!methodKey) return null;
+    return {
+      key: methodKey,
+      confidence: inferredClassKey || usedPropertyChain ? "inferred" : "confirmed",
+    };
   }
 
   function resolvePropertyTarget(
@@ -1556,59 +1795,7 @@ export async function parseTypeScriptFiles(
     scopeKey?: string,
     ownerObjectKey?: string,
   ): string | null {
-    const fileIndex = fileIndexMap.get(filePath);
-    if (!fileIndex) return null;
-    if (receiver.kind === ts.SyntaxKind.ThisKeyword && ownerClassKey) {
-      let classKey: string | undefined = ownerClassKey;
-      while (classKey) {
-        const method = chooseStaticTarget(fileIndex.classMethodsByClassKey.get(classKey)?.get(memberName), nodes);
-        if (method) return method;
-        classKey = classBaseTargets.get(classKey);
-      }
-      return null;
-    }
-    if (receiver.kind === ts.SyntaxKind.SuperKeyword && ownerClassKey) {
-      let baseClassKey = classBaseTargets.get(ownerClassKey);
-      while (baseClassKey) {
-        const method = chooseStaticTarget(fileIndex.classMethodsByClassKey.get(baseClassKey)?.get(memberName), nodes);
-        if (method) return method;
-        baseClassKey = classBaseTargets.get(baseClassKey);
-      }
-      return null;
-    }
-    if (receiver.kind === ts.SyntaxKind.ThisKeyword && ownerObjectKey) {
-      return chooseStaticTarget(fileIndex.objectMethodsByObjectKey.get(ownerObjectKey)?.get(memberName), nodes);
-    }
-
-    if (ts.isIdentifier(receiver)) {
-      const namespaceBinding = fileIndex.importsByLocalName.get(receiver.text);
-      if (namespaceBinding?.targetFilePath) {
-        if (namespaceBinding.importedName === "*") {
-          const namespaceFile = fileIndexMap.get(namespaceBinding.targetFilePath);
-          return chooseStaticTarget(namespaceFile?.exportedByName.get(memberName), nodes);
-        }
-        const importedTargetFile = fileIndexMap.get(namespaceBinding.targetFilePath);
-        const namespacePath = importedTargetFile?.namespaceExports.get(namespaceBinding.importedName);
-        return namespacePath
-          ? chooseStaticTarget(fileIndexMap.get(namespacePath)?.exportedByName.get(memberName), nodes)
-          : null;
-      }
-    }
-
-    const getReceiverKey = (expression: ts.Expression): string | null => {
-      if (ts.isIdentifier(expression)) return resolveSymbolKey(filePath, expression.text, scopeKey);
-      if (ts.isPropertyAccessExpression(expression)) {
-        const parentKey = getReceiverKey(expression.expression);
-        return parentKey ? fileIndex.objectPropertiesByObjectKey.get(parentKey)?.get(expression.name.text) ?? null : null;
-      }
-      return null;
-    };
-    const receiverKey = getReceiverKey(receiver);
-    if (!receiverKey) return null;
-    const objectMethod = chooseStaticTarget(fileIndex.objectMethodsByObjectKey.get(receiverKey)?.get(memberName), nodes);
-    if (objectMethod) return objectMethod;
-    const classKey = fileIndex.classInstanceClassKeys?.get(receiverKey) ?? receiverKey;
-    return chooseStaticTarget(fileIndex.classMethodsByClassKey.get(classKey)?.get(memberName), nodes);
+    return resolvePropertyCallTarget(filePath, receiver, memberName, ownerClassKey, scopeKey, ownerObjectKey)?.key ?? null;
   }
 
   function getInvokedCallbackParameterNames(calleeKey: string): ReadonlySet<string> {
@@ -1671,7 +1858,14 @@ export async function parseTypeScriptFiles(
             sourceExternalKey: item.filePath,
             targetExternalKey: item.targetFilePath,
             type: "EXPORTS",
-            metadata: { exportedName: item.exportedName, namespace: true, sourceLine: item.sourceLine },
+            metadata: {
+              exportedName: item.exportedName,
+              namespace: true,
+              sourceFilePath: item.filePath,
+              sourceLine: item.sourceLine,
+              confidence: "confirmed" satisfies EdgeConfidence,
+              resolutionStatus: "resolved" satisfies ResolutionStatus,
+            },
           });
           exportsChanged = true;
         }
@@ -1719,7 +1913,10 @@ export async function parseTypeScriptFiles(
             metadata: {
               exportedName,
               reExport: !item.local,
+              sourceFilePath: item.filePath,
               sourceLine: item.sourceLine,
+              confidence: (item.local ? "confirmed" : "inferred") satisfies EdgeConfidence,
+              resolutionStatus: "resolved" satisfies ResolutionStatus,
               ...(item.exportAll ? { exportAll: true } : {}),
             },
           });
@@ -1759,7 +1956,12 @@ export async function parseTypeScriptFiles(
             sourceExternalKey: item.sourceKey,
             targetExternalKey: targetKey,
             type: edgeType,
-            metadata: null,
+            metadata: {
+              sourceFilePath: item.filePath,
+              sourceLine: getLineSpan(typeExpr.getSourceFile(), typeExpr).startLine,
+              confidence: "confirmed" satisfies EdgeConfidence,
+              resolutionStatus: "resolved" satisfies ResolutionStatus,
+            },
           });
         }
       }
@@ -1778,12 +1980,13 @@ export async function parseTypeScriptFiles(
       if (node !== body.node && (ts.isFunctionLike(node) || ts.isClassLike(node))) return false;
       if (ts.isCallExpression(node)) {
         const expr = node.expression;
-        let calleeKey: string | null = null;
+        let resolvedCall: { readonly key: string; readonly confidence: EdgeConfidence } | null = null;
         if (ts.isIdentifier(expr)) {
-          calleeKey = resolveSymbolKey(body.filePath, expr.text, body.ownerExternalKey);
+          resolvedCall = resolveSymbolTarget(body.filePath, expr.text, body.ownerExternalKey);
         } else if (ts.isPropertyAccessExpression(expr)) {
-          calleeKey = resolvePropertyTarget(body.filePath, expr.expression, expr.name.text, body.ownerClassKey, body.ownerExternalKey, body.ownerObjectKey);
+          resolvedCall = resolvePropertyCallTarget(body.filePath, expr.expression, expr.name.text, body.ownerClassKey, body.ownerExternalKey, body.ownerObjectKey);
         }
+        const calleeKey = resolvedCall?.key ?? null;
         if (calleeKey && calleeKey !== body.ownerExternalKey) {
           edges.push({
             sourceExternalKey: body.ownerExternalKey,
@@ -1792,7 +1995,8 @@ export async function parseTypeScriptFiles(
             metadata: {
               sourceFilePath: body.filePath,
               sourceLine: getLineSpan(body.sourceFile, node).startLine,
-              confidence: "verified",
+              confidence: (resolvedCall?.confidence ?? "confirmed") satisfies EdgeConfidence,
+              resolutionStatus: "resolved" satisfies ResolutionStatus,
             },
           });
           const invokedCallbackParams = getInvokedCallbackParameterNames(calleeKey);
@@ -1805,7 +2009,7 @@ export async function parseTypeScriptFiles(
             const callbackNode = callbackKey ? graphNodeByKey.get(callbackKey) : null;
             if (
               callbackKey && callbackKey !== calleeKey && callbackKey !== body.ownerExternalKey &&
-              (callbackNode?.kind === "FUNCTION" || callbackNode?.kind === "METHOD") &&
+              (callbackNode?.kind === "FUNCTION" || callbackNode?.kind === "METHOD" || callbackNode?.kind === "COMPONENT") &&
               callbackNode.metadata?.hasImplementation === true
             ) {
               edges.push({
@@ -1815,7 +2019,8 @@ export async function parseTypeScriptFiles(
                 metadata: {
                   sourceFilePath: body.filePath,
                   sourceLine: getLineSpan(body.sourceFile, node).startLine,
-                  confidence: "verified",
+                  confidence: "inferred" satisfies EdgeConfidence,
+                  resolutionStatus: "resolved" satisfies ResolutionStatus,
                   callbackArgument: true,
                 },
               });
@@ -1835,8 +2040,31 @@ export async function parseTypeScriptFiles(
             metadata: {
               sourceFilePath: body.filePath,
               sourceLine: getLineSpan(body.sourceFile, node).startLine,
-              confidence: "verified",
+              confidence: "confirmed" satisfies EdgeConfidence,
+              resolutionStatus: "resolved" satisfies ResolutionStatus,
               constructorCall: true,
+            },
+          });
+        }
+      } else if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        const tag = node.tagName;
+        let componentKey: string | null = null;
+        if (ts.isIdentifier(tag) && isComponentIdentifierName(tag.text, false)) {
+          componentKey = resolveSymbolKey(body.filePath, tag.text, body.ownerExternalKey);
+        } else if (ts.isPropertyAccessExpression(tag)) {
+          componentKey = resolvePropertyTarget(body.filePath, tag.expression, tag.name.text, body.ownerClassKey, body.ownerExternalKey, body.ownerObjectKey);
+        }
+        if (componentKey && componentKey !== body.ownerExternalKey) {
+          edges.push({
+            sourceExternalKey: body.ownerExternalKey,
+            targetExternalKey: componentKey,
+            type: "REFERENCES",
+            metadata: {
+              componentUsage: true,
+              sourceFilePath: body.filePath,
+              sourceLine: getLineSpan(body.sourceFile, node).startLine,
+              confidence: "confirmed" satisfies EdgeConfidence,
+              resolutionStatus: "resolved" satisfies ResolutionStatus,
             },
           });
         }
@@ -1863,7 +2091,8 @@ export async function parseTypeScriptFiles(
             metadata: {
               sourceFilePath: refItem.filePath,
               sourceLine: getLineSpan(node.getSourceFile(), node).startLine,
-              confidence: "verified",
+              confidence: "confirmed" satisfies EdgeConfidence,
+              resolutionStatus: "resolved" satisfies ResolutionStatus,
             },
           });
         }
