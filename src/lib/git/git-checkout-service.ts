@@ -4,7 +4,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { ServiceError } from "@/lib/services/errors";
+import {
+  IngestionCancelledError,
+  isCancellationError,
+  ServiceError,
+  throwIfAborted,
+} from "@/lib/services/errors";
 import { getGitHubAccessTokenForUser } from "@/lib/services/github-integration-service";
 import {
   gitCheckoutOptionsSchema,
@@ -31,6 +36,75 @@ export interface GitCheckoutHandle {
 
 export interface GitCheckoutDeps {
   readonly getAccessToken?: (userId: string) => Promise<string>;
+  /** Test seam for asserting the exact checkout command and child environment. */
+  readonly runGitCommand?: typeof runGitCommand;
+}
+
+export interface GitCheckoutRuntimeOptions {
+  readonly signal?: AbortSignal;
+  readonly onProgress?: (event: {
+    readonly stage: "cloning" | "checkout_complete";
+  }) => void;
+}
+
+const GIT_SECURITY_CONFIG_ARGS: readonly string[] = [
+  "-c",
+  "core.symlinks=false",
+  "-c",
+  "submodule.recurse=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+];
+
+export function buildGitProtocolEnv(
+  sourceType: GitCheckoutSource["type"],
+  extraEnv: Record<string, string> = {},
+): Record<string, string> {
+  return {
+    ...extraEnv,
+    GIT_TERMINAL_PROMPT: "0",
+    // Restrict Git transport protocols: only HTTPS for remote GitHub checkouts,
+    // and only local file transport for explicit local test fixtures.
+    GIT_ALLOW_PROTOCOL: sourceType === "github" ? "https" : "file",
+  };
+}
+
+export function buildGitCloneArgs(
+  sourceType: GitCheckoutSource["type"],
+  remoteLocation: string,
+  checkoutDir: string,
+  ref: string | null,
+): string[] {
+  return [
+    ...GIT_SECURITY_CONFIG_ARGS,
+    "clone",
+    "--quiet",
+    "--depth",
+    "1",
+    "--single-branch",
+    "--no-tags",
+    ...(sourceType === "local" ? ["--no-local"] : []),
+    ...(ref ? ["--branch", ref] : []),
+    "--",
+    remoteLocation,
+    checkoutDir,
+  ];
+}
+
+export function buildGitFetchArgs(
+  remoteLocation: string,
+  ref: string,
+): string[] {
+  return [
+    ...GIT_SECURITY_CONFIG_ARGS,
+    "fetch",
+    "--depth",
+    "1",
+    "--no-tags",
+    "--",
+    remoteLocation,
+    ref,
+  ];
 }
 
 function sanitizeGitMessage(message: string, secretValues: string[]): string {
@@ -51,10 +125,13 @@ export async function runGitCommand(
     readonly timeoutMs?: number;
     readonly env?: Record<string, string>;
     readonly secretValues?: string[];
+    readonly signal?: AbortSignal;
   } = {},
 ): Promise<GitCommandResult> {
   const timeoutMs = options.timeoutMs ?? 30_000;
   const secretValues = options.secretValues ?? [];
+
+  throwIfAborted(options.signal, "Git checkout was cancelled.");
 
   try {
     const { stdout, stderr } = await execFileAsync("git", [...args], {
@@ -62,6 +139,7 @@ export async function runGitCommand(
       timeout: timeoutMs,
       maxBuffer: MAX_GIT_OUTPUT_BYTES,
       shell: false,
+      signal: options.signal,
       env: {
         ...process.env,
         GIT_TERMINAL_PROMPT: "0",
@@ -75,6 +153,10 @@ export async function runGitCommand(
       stderr: typeof stderr === "string" ? stderr : String(stderr),
     };
   } catch (error) {
+    if (options.signal?.aborted || isCancellationError(error)) {
+      throw new IngestionCancelledError("Git checkout was cancelled.");
+    }
+
     const err = error as {
       killed?: boolean;
       signal?: string | null;
@@ -204,9 +286,14 @@ export async function checkoutGitRepository(
   rawSource: GitCheckoutSource,
   rawOptions: Partial<GitCheckoutOptions> = {},
   deps: GitCheckoutDeps = {},
+  runtimeOptions: GitCheckoutRuntimeOptions = {},
 ): Promise<GitCheckoutHandle> {
   const source = gitCheckoutSourceSchema.parse(rawSource);
   const options = gitCheckoutOptionsSchema.parse(rawOptions);
+  const signal = runtimeOptions.signal;
+  const runCommand = deps.runGitCommand ?? runGitCommand;
+
+  throwIfAborted(signal, "Git checkout was cancelled.");
 
   const checkoutDir = await fs.mkdtemp(
     path.join(os.tmpdir(), "repotapestry-checkout-"),
@@ -219,58 +306,73 @@ export async function checkoutGitRepository(
 
   try {
     if (source.type === "github") {
-      const getAccessToken = deps.getAccessToken ?? getGitHubAccessTokenForUser;
-      const token = await getAccessToken(source.userId);
-      secretValues.push(token);
+      if (source.userId) {
+        const getAccessToken = deps.getAccessToken ?? getGitHubAccessTokenForUser;
+        const token = await getAccessToken(source.userId);
+        throwIfAborted(signal, "Git checkout was cancelled.");
+        secretValues.push(token);
 
-      const askPass = await createAskPassHelper(token);
-      askPassDir = askPass.askPassDir;
-      gitEnv = askPass.env;
+        const askPass = await createAskPassHelper(token);
+        askPassDir = askPass.askPassDir;
+        gitEnv = buildGitProtocolEnv("github", askPass.env);
+      } else {
+        gitEnv = buildGitProtocolEnv("github", { GIT_TERMINAL_PROMPT: "0" });
+      }
       remoteLocation = `https://github.com/${encodeURIComponent(source.owner)}/${encodeURIComponent(source.name)}.git`;
     } else {
+      gitEnv = buildGitProtocolEnv("local");
       remoteLocation = await resolveLocalSourceUrl(source.localPath);
     }
 
     const ref = options.ref ?? null;
+    runtimeOptions.onProgress?.({ stage: "cloning" });
 
     if (ref && COMMIT_SHA_REGEX.test(ref)) {
-      await runGitCommand(["init", "--quiet", "--", checkoutDir], {
+      await runCommand(
+        [...GIT_SECURITY_CONFIG_ARGS, "init", "--quiet", "--", checkoutDir],
+        {
+          timeoutMs: options.timeoutMs,
+          env: gitEnv,
+          secretValues,
+          signal,
+        },
+      );
+      await runCommand(buildGitFetchArgs(remoteLocation, ref), {
+        cwd: checkoutDir,
         timeoutMs: options.timeoutMs,
         env: gitEnv,
         secretValues,
+        signal,
       });
-      await runGitCommand(
-        ["fetch", "--depth", "1", "--", remoteLocation, ref],
+      await runCommand(
+        [
+          ...GIT_SECURITY_CONFIG_ARGS,
+          "checkout",
+          "--quiet",
+          "--detach",
+          "FETCH_HEAD",
+        ],
         {
           cwd: checkoutDir,
           timeoutMs: options.timeoutMs,
           env: gitEnv,
           secretValues,
+          signal,
         },
       );
-      await runGitCommand(["checkout", "--quiet", "--detach", "FETCH_HEAD"], {
-        cwd: checkoutDir,
-        timeoutMs: options.timeoutMs,
-        env: gitEnv,
-        secretValues,
-      });
     } else {
-      const cloneArgs = [
-        "clone",
-        "--quiet",
-        "--depth",
-        "1",
-        ...(source.type === "local" ? ["--no-local"] : []),
-        ...(ref ? ["--branch", ref] : []),
-        "--",
+      const cloneArgs = buildGitCloneArgs(
+        source.type,
         remoteLocation,
         checkoutDir,
-      ];
+        ref,
+      );
 
-      await runGitCommand(cloneArgs, {
+      await runCommand(cloneArgs, {
         timeoutMs: options.timeoutMs,
         env: gitEnv,
         secretValues,
+        signal,
       });
     }
 
@@ -278,6 +380,8 @@ export async function checkoutGitRepository(
       await fs.rm(askPassDir, { recursive: true, force: true });
       askPassDir = null;
     }
+
+    runtimeOptions.onProgress?.({ stage: "checkout_complete" });
 
     return {
       checkoutDir,
@@ -303,8 +407,14 @@ export async function withTemporaryGitCheckout<T>(
   rawOptions: Partial<GitCheckoutOptions>,
   callback: (handle: Omit<GitCheckoutHandle, "cleanup">) => Promise<T>,
   deps: GitCheckoutDeps = {},
+  runtimeOptions: GitCheckoutRuntimeOptions = {},
 ): Promise<T> {
-  const handle = await checkoutGitRepository(rawSource, rawOptions, deps);
+  const handle = await checkoutGitRepository(
+    rawSource,
+    rawOptions,
+    deps,
+    runtimeOptions,
+  );
   try {
     return await callback({
       checkoutDir: handle.checkoutDir,

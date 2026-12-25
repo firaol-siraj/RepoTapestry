@@ -51,6 +51,8 @@ export interface RepositoryOverviewItem {
   readonly branch: string | null;
   readonly commit: string | null;
   readonly indexingStatus: IndexingStatus;
+  readonly indexingError: string | null;
+  readonly indexTruncated: boolean;
   readonly indexedFileCount: number | null;
   readonly graphNodeCount: number;
   readonly symbolNodeCount: number;
@@ -204,6 +206,8 @@ export async function getRepositoryOverviewForUser(
         branch: revision?.branch ?? null,
         commit: revision?.commitSha ?? null,
         indexingStatus: repository.indexingStatus,
+        indexingError: repository.indexingError ?? revision?.errorMessage ?? null,
+        indexTruncated: repository.indexTruncated,
         indexedFileCount,
         graphNodeCount: repository.graphNodeCount,
         symbolNodeCount,

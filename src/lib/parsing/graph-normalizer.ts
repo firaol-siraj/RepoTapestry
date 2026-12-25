@@ -4,6 +4,10 @@ import type {
   ParsedGraphNode,
 } from "@/lib/parsing/graph-types";
 
+function compareStableText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /**
  * Deduplicates nodes by `externalKey`, deduplicates edges by
  * `(sourceExternalKey, targetExternalKey, type)`, drops dangling edges,
@@ -46,15 +50,15 @@ export function normalizeParsedGraph(
   }
 
   const nodes = Array.from(nodeMap.values()).sort((a, b) =>
-    a.externalKey.localeCompare(b.externalKey),
+    compareStableText(a.externalKey, b.externalKey),
   );
 
   const edges = Array.from(edgeMap.values()).sort((a, b) => {
-    const srcCmp = a.sourceExternalKey.localeCompare(b.sourceExternalKey);
+    const srcCmp = compareStableText(a.sourceExternalKey, b.sourceExternalKey);
     if (srcCmp !== 0) return srcCmp;
-    const tgtCmp = a.targetExternalKey.localeCompare(b.targetExternalKey);
+    const tgtCmp = compareStableText(a.targetExternalKey, b.targetExternalKey);
     if (tgtCmp !== 0) return tgtCmp;
-    return a.type.localeCompare(b.type);
+    return compareStableText(a.type, b.type);
   });
 
   return {

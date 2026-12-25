@@ -5,6 +5,23 @@ import { fetchGitHubWithRateLimitBackoff, githubRateLimitError, isGitHubRateLimi
 
 const GITHUB_API_BASE_URL = "https://api.github.com";
 
+function getGitHubApiBaseUrl(): string {
+  const override = process.env.GITHUB_API_BASE_URL?.trim();
+  if (!override) return GITHUB_API_BASE_URL;
+  try {
+    const parsed = new URL(override);
+    if (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+    ) {
+      return parsed.origin;
+    }
+  } catch {
+    return GITHUB_API_BASE_URL;
+  }
+  return GITHUB_API_BASE_URL;
+}
+
 export interface NormalizedGitHubRepository {
   readonly externalId: string;
   readonly owner: string;
@@ -41,13 +58,13 @@ export interface GitHubClient {
     options: ListGitHubRepositoriesOptions,
   ): Promise<GitHubRepositoryPage>;
   getRepositoryByFullName(
-    accessToken: string,
+    accessToken: string | null,
     owner: string,
     name: string,
     fetchImpl?: typeof fetch,
   ): Promise<NormalizedGitHubRepository>;
   getRepositoryById(
-    accessToken: string,
+    accessToken: string | null,
     externalId: string,
     fetchImpl?: typeof fetch,
   ): Promise<NormalizedGitHubRepository>;
@@ -174,10 +191,19 @@ function mapGitHubHttpError(response: Response): ServiceError {
 
 async function requestGitHubJson(
   path: string,
-  accessToken: string,
+  accessToken: string | null,
   fetchImpl: typeof fetch = fetch,
+  options: { readonly allowUnauthenticated?: boolean } = {},
 ): Promise<{ data: unknown; headers: Headers }> {
-  if (!accessToken.trim()) {
+  if (accessToken === null) {
+    if (!options.allowUnauthenticated) {
+      throw new ServiceError(
+        "UNAUTHORIZED",
+        401,
+        "Your GitHub authorization is missing or expired. Please reconnect GitHub.",
+      );
+    }
+  } else if (!accessToken.trim()) {
     throw new ServiceError(
       "UNAUTHORIZED",
       401,
@@ -185,16 +211,20 @@ async function requestGitHubJson(
     );
   }
 
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "RepoTapestry",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  if (accessToken !== null) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+
   let response: Response;
   try {
-    response = await fetchGitHubWithRateLimitBackoff(fetchImpl, `${GITHUB_API_BASE_URL}${path}`, {
+    response = await fetchGitHubWithRateLimitBackoff(fetchImpl, `${getGitHubApiBaseUrl()}${path}`, {
       method: "GET",
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${accessToken}`,
-        "User-Agent": "RepoTapestry",
-        "X-GitHub-Api-Version": "2022-11-28",
-      },
+      headers,
       cache: "no-store",
     });
   } catch {
@@ -260,7 +290,7 @@ export async function listAccessibleGitHubRepositories(
 }
 
 export async function getGitHubRepositoryByFullName(
-  accessToken: string,
+  accessToken: string | null,
   owner: string,
   name: string,
   fetchImpl: typeof fetch = fetch,
@@ -271,13 +301,14 @@ export async function getGitHubRepositoryByFullName(
     `/repos/${encodedOwner}/${encodedName}`,
     accessToken,
     fetchImpl,
+    { allowUnauthenticated: true },
   );
 
   return normalizeGitHubRepository(data);
 }
 
 export async function getGitHubRepositoryById(
-  accessToken: string,
+  accessToken: string | null,
   externalId: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<NormalizedGitHubRepository> {
@@ -293,6 +324,7 @@ export async function getGitHubRepositoryById(
     `/repositories/${externalId}`,
     accessToken,
     fetchImpl,
+    { allowUnauthenticated: true },
   );
 
   return normalizeGitHubRepository(data);

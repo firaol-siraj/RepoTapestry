@@ -19,7 +19,7 @@ function createStubGitHubClient(readableByToken: Record<string, string[]>): GitH
     },
     getRepositoryByFullName: async (token, owner, name) => {
       const fullName = `${owner}/${name}`.toLowerCase();
-      const allowed = readableByToken[token] ?? [];
+      const allowed = token ? (readableByToken[token] ?? []) : [];
       if (!allowed.includes(fullName)) {
         throw new ServiceError("NOT_FOUND", 404, "Repository not found on GitHub.");
       }
@@ -35,7 +35,7 @@ function createStubGitHubClient(readableByToken: Record<string, string[]>): GitH
       };
     },
     getRepositoryById: async (token, externalId) => {
-      const allowed = readableByToken[token] ?? [];
+      const allowed = token ? (readableByToken[token] ?? []) : [];
       if (!allowed.includes(externalId)) {
         throw new ServiceError("NOT_FOUND", 404, "Repository not found on GitHub.");
       }
@@ -54,6 +54,51 @@ function createStubGitHubClient(readableByToken: Record<string, string[]>): GitH
 }
 
 describe("repository-access-service", () => {
+  it("verifies public access without OAuth, including after an optional OAuth token is revoked", async () => {
+    clearRepositoryAccessCache();
+    const tokensSeen: Array<string | null> = [];
+    const githubClient: GitHubClient = {
+      listAccessibleRepositories: async () => { throw new Error("unused"); },
+      getRepositoryByFullName: async () => { throw new Error("unused"); },
+      getRepositoryById: async (token) => {
+        tokensSeen.push(token);
+        if (token !== null) {
+          throw new ServiceError("UNAUTHORIZED", 401, "Revoked");
+        }
+        return {
+          externalId: "public-1",
+          owner: "vercel",
+          name: "next.js",
+          fullName: "vercel/next.js",
+          description: null,
+          visibility: "PUBLIC",
+          defaultBranch: "canary",
+          url: "https://github.com/vercel/next.js",
+        };
+      },
+    };
+
+    const result = await filterReadableRepositoriesForUser(
+      USER_B,
+      [{
+        id: "repo_public",
+        owner: "vercel",
+        name: "next.js",
+        fullName: "vercel/next.js",
+        externalId: "public-1",
+        visibility: "PUBLIC",
+      }],
+      {
+        getAccessToken: async () => "expired-token",
+        githubClient,
+        skipCache: true,
+      },
+    );
+
+    assert.deepEqual(tokensSeen, ["expired-token", null]);
+    assert.deepEqual(result.repositories.map((repository) => repository.id), ["repo_public"]);
+  });
+
   it("prevents User B from seeing User A's GitHub repositories in the same workspace", async () => {
     clearRepositoryAccessCache();
     const now = new Date();
@@ -164,5 +209,91 @@ describe("repository-access-service", () => {
 
     assert.equal(result.repositories.length, 0);
     assert.equal(result.githubAccessRevoked, true);
+  });
+
+  it("does not allow a spoofed record with a cached fullName to bypass a denied externalId", async () => {
+    clearRepositoryAccessCache();
+    const githubClient = createStubGitHubClient({
+      token_a: ["100", "acme/shared-docs"],
+    });
+    const getAccessToken = async () => "token_a";
+
+    const realRepo = {
+      id: "repo_real",
+      owner: "acme",
+      name: "shared-docs",
+      fullName: "acme/shared-docs",
+      externalId: "100",
+    };
+    const spoofedRepo = {
+      id: "repo_spoofed",
+      owner: "acme",
+      name: "shared-docs",
+      fullName: "acme/shared-docs",
+      externalId: "999",
+    };
+
+    const first = await filterReadableRepositoriesForUser(USER_A, [realRepo], {
+      getAccessToken,
+      githubClient,
+    });
+    assert.deepEqual(first.repositories.map((r) => r.id), ["repo_real"]);
+
+    const second = await filterReadableRepositoriesForUser(USER_A, [spoofedRepo], {
+      getAccessToken,
+      githubClient,
+    });
+    assert.deepEqual(second.repositories, []);
+  });
+
+  it("does not cache transient GitHub errors (429, 5xx, network) as denials and reports githubUnavailable", async () => {
+    clearRepositoryAccessCache();
+    let attempt = 0;
+    const repo = {
+      id: "repo_flaky",
+      owner: "acme",
+      name: "flaky",
+      fullName: "acme/flaky",
+      externalId: "777",
+    };
+
+    const githubClient: GitHubClient = {
+      listAccessibleRepositories: async () => { throw new Error("unused"); },
+      getRepositoryByFullName: async () => { throw new Error("unused"); },
+      getRepositoryById: async () => {
+        attempt += 1;
+        if (attempt === 1) throw new ServiceError("RATE_LIMITED", 429, "Rate limited");
+        if (attempt === 2) throw new ServiceError("BAD_GATEWAY", 502, "GitHub 502");
+        if (attempt === 3) throw new Error("ECONNRESET");
+        return {
+          externalId: "777",
+          owner: "acme",
+          name: "flaky",
+          fullName: "acme/flaky",
+          description: null,
+          visibility: "PUBLIC",
+          defaultBranch: "main",
+          url: "https://github.com/acme/flaky",
+        };
+      },
+    };
+
+    for (const expectedAttempts of [1, 2, 3]) {
+      const failed = await filterReadableRepositoriesForUser(USER_A, [repo], {
+        getAccessToken: async () => "token_a",
+        githubClient,
+      });
+      assert.equal(attempt, expectedAttempts);
+      assert.equal(failed.repositories.length, 0);
+      assert.equal(failed.githubUnavailable, true);
+    }
+
+    const recovered = await filterReadableRepositoriesForUser(USER_A, [repo], {
+      getAccessToken: async () => "token_a",
+      githubClient,
+    });
+    assert.equal(attempt, 4);
+    assert.equal(recovered.githubUnavailable, false);
+    assert.deepEqual(recovered.repositories.map((r) => r.id), ["repo_flaky"]);
   });
 });

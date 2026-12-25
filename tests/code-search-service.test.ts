@@ -19,7 +19,8 @@ function createStubGitHubClient(readableByToken: Record<string, string[]>): GitH
     },
     getRepositoryByFullName: async (token, owner, name) => {
       const fullName = `${owner}/${name}`.toLowerCase();
-      if (!(readableByToken[token] ?? []).includes(fullName)) {
+      const allowed = token ? (readableByToken[token] ?? []) : [];
+      if (!allowed.includes(fullName)) {
         throw new ServiceError("NOT_FOUND", 404, "Not found");
       }
       return {
