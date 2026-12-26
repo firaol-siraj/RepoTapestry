@@ -29,6 +29,12 @@ import {
   type DashboardWorkspaceLink,
 } from "@/components/dashboard/dashboard-sidebar";
 import { buildHighlightedCodeSegments } from "@/lib/search/syntax";
+import { validateSafeRegexPattern } from "@/lib/search/safe-regex";
+import { RequestRaceGuard } from "@/lib/search/request-guard";
+import {
+  formatPreviewErrorMessage,
+  resolveSearchResultSelection,
+} from "@/lib/search/selection";
 import type {
   CodeSearchResponse,
   FilePreviewResponse,
@@ -46,11 +52,11 @@ import {
   STITCH_FIXTURE_SEARCH,
 } from "@/lib/search/fixture";
 
-const SCOPE_TABS: ReadonlyArray<{ id: SearchScope; label: string }> = [
-  { id: "all", label: "All" },
-  { id: "code", label: "Code" },
-  { id: "symbols", label: "Symbols" },
-  { id: "files", label: "Files" },
+const SCOPE_TABS: ReadonlyArray<{ id: SearchScope; label: string; description: string }> = [
+  { id: "all", label: "All", description: "Search code lines, symbol definitions, and file paths" },
+  { id: "code", label: "Code", description: "Search file contents only" },
+  { id: "symbols", label: "Symbols", description: "Search indexed symbol definitions only" },
+  { id: "files", label: "Files", description: "Search file paths only" },
 ];
 
 const SEARCH_TIPS: ReadonlyArray<{ syntax: string; description: string; query: string }> = [
@@ -268,6 +274,7 @@ export function CodeSearchDashboard({
   initialLangs = [],
   initialPath = "",
   initialBranch = "",
+  initialBranches = [],
   initialCaseSensitive = false,
   initialRegex = false,
   initialFile = "",
@@ -288,6 +295,7 @@ export function CodeSearchDashboard({
   initialLangs?: readonly string[];
   initialPath?: string;
   initialBranch?: string;
+  initialBranches?: readonly string[];
   initialCaseSensitive?: boolean;
   initialRegex?: boolean;
   initialFile?: string;
@@ -310,7 +318,7 @@ export function CodeSearchDashboard({
     useFixture ? ["TypeScript"] : [...initialLangs],
   );
   const [selectedBranches, setSelectedBranches] = useState<string[]>(
-    initialBranch ? [initialBranch] : [],
+    initialBranches.length ? [...initialBranches] : initialBranch ? [initialBranch] : [],
   );
   const [pathFilter, setPathFilter] = useState(initialPath);
   const [pathPopoverOpen, setPathPopoverOpen] = useState(false);
@@ -333,6 +341,7 @@ export function CodeSearchDashboard({
   const [isSearching, setIsSearching] = useState(false);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [githubRevoked, setGithubRevoked] = useState(false);
 
   const [selectedFileKey, setSelectedFileKey] = useState<string>(() => {
@@ -358,8 +367,20 @@ export function CodeSearchDashboard({
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
-  const searchAbortRef = useRef<AbortController | null>(null);
-  const previewAbortRef = useRef<AbortController | null>(null);
+  const preserveInitialSelectionRef = useRef(Boolean(initialFile));
+  const initialFileKeyRef = useRef<string | null>(
+    initialFile && initialRepos[0] ? `${initialRepos[0]}:${initialFile}` : null,
+  );
+  const initialLineRef = useRef<number>(initialLine);
+  const [searchGuard] = useState(() => new RequestRaceGuard());
+  const [previewGuard] = useState(() => new RequestRaceGuard());
+
+  useEffect(() => {
+    return () => {
+      searchGuard.dispose();
+      previewGuard.dispose();
+    };
+  }, [previewGuard, searchGuard]);
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
@@ -376,12 +397,7 @@ export function CodeSearchDashboard({
 
   const regexError = useMemo(() => {
     if (!regexMode || !query.trim()) return null;
-    try {
-      new RegExp(query);
-      return null;
-    } catch (err) {
-      return err instanceof Error ? err.message : "Invalid regular expression";
-    }
+    return validateSafeRegexPattern(query);
   }, [regexMode, query]);
 
   const hasActiveQuery =
@@ -418,10 +434,9 @@ export function CodeSearchDashboard({
         return;
       }
 
-      previewAbortRef.current?.abort();
-      const controller = new AbortController();
-      previewAbortRef.current = controller;
+      const { requestId, signal } = previewGuard.begin();
       setIsPreviewLoading(true);
+      setPreviewError(null);
 
       try {
         const params = new URLSearchParams({
@@ -429,39 +444,76 @@ export function CodeSearchDashboard({
           path: group.path,
           line: String(line),
         });
+        if (group.commit) params.set("ref", group.commit);
         if (query.trim()) params.set("q", query.trim());
         if (caseSensitive) params.set("caseSensitive", "true");
         if (regexMode) params.set("regex", "true");
 
         const res = await fetch(`/api/files/preview?${params.toString()}`, {
-          signal: controller.signal,
+          signal,
         });
-        if (!res.ok) return;
+        if (!previewGuard.isLatest(requestId)) return;
+        if (!res.ok) {
+          let apiMessage: string | null = null;
+          try {
+            const errPayload = (await res.json()) as { error?: { message?: string } };
+            apiMessage = errPayload?.error?.message ?? null;
+          } catch {
+            // ignore non-JSON error body
+          }
+          if (!previewGuard.isLatest(requestId)) return;
+          setPreviewData(null);
+          setReferencesData(null);
+          setPreviewError(formatPreviewErrorMessage(res.status, apiMessage));
+          return;
+        }
         const preview = (await res.json()) as FilePreviewResponse;
+        if (!previewGuard.isLatest(requestId)) return;
         setPreviewData(preview);
+        setPreviewError(null);
 
         const firstSym = preview.symbols[0];
         if (firstSym) {
+          const refParams = new URLSearchParams({
+            repo: group.repo,
+            symbol: firstSym.name,
+            filePath: preview.path,
+          });
+          if (preview.commit ?? group.commit) {
+            refParams.set("ref", (preview.commit ?? group.commit)!);
+          }
           const refRes = await fetch(
-            `/api/symbols/references?repo=${encodeURIComponent(group.repo)}&symbol=${encodeURIComponent(firstSym.name)}`,
-            { signal: controller.signal },
+            `/api/symbols/references?${refParams.toString()}`,
+            { signal },
           );
+          if (!previewGuard.isLatest(requestId)) return;
           if (refRes.ok) {
             const refPayload = (await refRes.json()) as {
               references: SymbolReferencesResponse | null;
             };
-            setReferencesData(refPayload.references);
+            if (previewGuard.isLatest(requestId)) {
+              setReferencesData(refPayload.references);
+            }
+          } else {
+            setReferencesData(null);
           }
         } else {
           setReferencesData(null);
         }
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") return;
+        if (previewGuard.isLatest(requestId)) {
+          setPreviewData(null);
+          setReferencesData(null);
+          setPreviewError("Network error while loading file preview. Try again.");
+        }
       } finally {
-        setIsPreviewLoading(false);
+        if (previewGuard.isLatest(requestId)) {
+          setIsPreviewLoading(false);
+        }
       }
     },
-    [caseSensitive, query, regexMode, useFixture],
+    [caseSensitive, previewGuard, query, regexMode, useFixture],
   );
 
   const selectResult = useCallback(
@@ -486,7 +538,7 @@ export function CodeSearchDashboard({
     for (const r of selectedRepos) urlParams.append("repo", r);
     for (const l of selectedLangs) urlParams.append("lang", l);
     if (pathFilter.trim()) urlParams.set("path", pathFilter.trim());
-    if (selectedBranches[0]) urlParams.set("branch", selectedBranches[0]);
+    for (const b of selectedBranches) urlParams.append("branch", b);
     if (caseSensitive) urlParams.set("case", "1");
     if (regexMode) urlParams.set("regex", "1");
     if (selectedFileKey.includes(":")) {
@@ -513,17 +565,24 @@ export function CodeSearchDashboard({
 
   const executeSearch = useCallback(
     async (cursor?: string) => {
-      if (useFixture || regexError) return;
+      if (useFixture) return;
+      if (regexError) {
+        searchGuard.abortCurrent();
+        setIsSearching(false);
+        return;
+      }
       if (!hasActiveQuery) {
+        searchGuard.abortCurrent();
+        previewGuard.abortCurrent();
+        setIsSearching(false);
+        setIsPreviewLoading(false);
         setSearchData(EMPTY_SEARCH_RESPONSE);
         setPreviewData(null);
         setReferencesData(null);
         return;
       }
 
-      searchAbortRef.current?.abort();
-      const controller = new AbortController();
-      searchAbortRef.current = controller;
+      const { requestId, signal } = searchGuard.begin();
       setIsSearching(true);
       setSearchError(null);
       setGithubRevoked(false);
@@ -536,15 +595,17 @@ export function CodeSearchDashboard({
         for (const r of selectedRepos) params.append("repo", r);
         for (const l of selectedLangs) params.append("lang", l);
         if (pathFilter.trim()) params.set("path", pathFilter.trim());
-        if (selectedBranches[0]) params.set("branch", selectedBranches[0]);
+        for (const b of selectedBranches) params.append("branch", b);
         if (caseSensitive) params.set("caseSensitive", "true");
         if (regexMode) params.set("regex", "true");
         if (cursor) params.set("cursor", cursor);
 
         const res = await fetch(`/api/search?${params.toString()}`, {
-          signal: controller.signal,
+          signal,
         });
+        if (!searchGuard.isLatest(requestId)) return;
         const payload = await res.json();
+        if (!searchGuard.isLatest(requestId)) return;
 
         if (!res.ok) {
           if (res.status === 401) {
@@ -568,22 +629,36 @@ export function CodeSearchDashboard({
           }));
         } else {
           setSearchData(data);
-          const firstGroup = data.groups[0];
-          if (firstGroup) {
-            const firstLine = firstGroup.matches[0]?.line ?? 1;
-            setSelectedFileKey(`${firstGroup.repo}:${firstGroup.path}`);
-            setSelectedLine(firstLine);
-            void loadPreview(firstGroup, firstLine);
+          const preserveKey = preserveInitialSelectionRef.current
+            ? initialFileKeyRef.current
+            : null;
+          preserveInitialSelectionRef.current = false;
+          const target = resolveSearchResultSelection(
+            data.groups,
+            preserveKey,
+            initialLineRef.current,
+          );
+          if (target) {
+            setSelectedFileKey(target.key);
+            setSelectedLine(target.line);
+            void loadPreview(target.group, target.line);
           } else {
+            previewGuard.abortCurrent();
+            setIsPreviewLoading(false);
+            setPreviewError(null);
             setPreviewData(null);
             setReferencesData(null);
           }
         }
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") return;
-        setSearchError("Network error while searching. Try again.");
+        if (searchGuard.isLatest(requestId)) {
+          setSearchError("Network error while searching. Try again.");
+        }
       } finally {
-        setIsSearching(false);
+        if (searchGuard.isLatest(requestId)) {
+          setIsSearching(false);
+        }
       }
     },
     [
@@ -591,10 +666,12 @@ export function CodeSearchDashboard({
       hasActiveQuery,
       loadPreview,
       pathFilter,
+      previewGuard,
       query,
       regexError,
       regexMode,
       scope,
+      searchGuard,
       selectedBranches,
       selectedLangs,
       selectedRepos,
@@ -1010,7 +1087,7 @@ export function CodeSearchDashboard({
 
             {regexError ? (
               <p role="alert" className="px-1 text-xs text-[#DC2626]">
-                Invalid regular expression: {regexError}
+                {regexError}
               </p>
             ) : null}
 
@@ -1030,6 +1107,7 @@ export function CodeSearchDashboard({
                         type="button"
                         role="tab"
                         aria-selected={active}
+                        title={tab.description}
                         onClick={() => setScope(tab.id)}
                         className={`rounded-[6px] px-2 py-1 text-[12px] leading-[16px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A2FC9] ${
                           active
@@ -1296,12 +1374,17 @@ export function CodeSearchDashboard({
               >
                 <div
                   aria-live="polite"
-                  className="flex items-center justify-between gap-2 px-1 text-[13px] leading-[18px] text-[#5D5C70]"
+                  className="flex flex-wrap items-center justify-between gap-2 px-1 text-[13px] leading-[18px] text-[#5D5C70]"
                 >
                   <span>
                     <span className="font-rt-mono">{searchData.totalMatches}</span> matches across{" "}
                     <span className="font-rt-mono">{searchData.totalFiles}</span> files ·{" "}
                     <span className="font-rt-mono">{searchData.tookMs}ms</span>
+                    {searchData.truncated ? (
+                      <span className="ml-2 rounded-full border border-[#FDE68A] bg-[#FFFBEB] px-2 py-0.5 text-[11px] font-medium text-[#92400E]">
+                        Scan limit reached — narrow filters for complete results
+                      </span>
+                    ) : null}
                   </span>
                   <span>Sorted by relevance</span>
                 </div>
@@ -1548,8 +1631,12 @@ export function CodeSearchDashboard({
                           </code>
                           <span className="text-[13px] leading-[18px] text-[#5D5C70]">
                             Defined at line {referencesData.definedAtLine} ·{" "}
-                            {referencesData.totalReferences} possible references across{" "}
-                            {referencesData.totalFiles} files
+                            {typeof referencesData.verifiedReferences === "number" &&
+                            referencesData.verifiedReferences > 0
+                              ? `${referencesData.verifiedReferences} verified, ${referencesData.totalReferences} total`
+                              : `${referencesData.totalReferences} possible references`}{" "}
+                            across {referencesData.totalFiles} files
+                            {referencesData.truncated ? " (capped)" : ""}
                           </span>
                         </div>
                         <button
@@ -1562,6 +1649,29 @@ export function CodeSearchDashboard({
                       </div>
                     ) : null}
                   </>
+                ) : previewError ? (
+                  <div
+                    role="alert"
+                    className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center"
+                  >
+                    <AlertCircle aria-hidden="true" className="h-6 w-6 text-[#DC2626]" />
+                    <div className="max-w-sm space-y-1">
+                      <p className="text-sm font-semibold text-[#14131F]">
+                        Unable to preview file
+                      </p>
+                      <p className="text-xs leading-5 text-[#5D5C70]">{previewError}</p>
+                    </div>
+                    {activeGroup ? (
+                      <button
+                        type="button"
+                        onClick={() => void loadPreview(activeGroup, selectedLine)}
+                        className="inline-flex items-center gap-1 rounded-[12px] border border-[#E5E3EE] bg-white px-3 py-1.5 text-xs font-medium text-[#14131F] hover:bg-[#F7F7FA]"
+                      >
+                        <RefreshCw aria-hidden="true" className="h-3 w-3" />
+                        <span>Retry preview</span>
+                      </button>
+                    ) : null}
+                  </div>
                 ) : (
                   <div className="flex flex-1 items-center justify-center p-8 text-center text-sm text-[#5D5C70]">
                     Select a match to preview the file.
@@ -1627,6 +1737,15 @@ export function CodeSearchDashboard({
                           className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left font-rt-mono text-xs hover:bg-[#F5F5FA]"
                         >
                           <span className="w-8 shrink-0 text-right text-[#5D5C70]">{ref.line}</span>
+                          {ref.isDefinition ? (
+                            <span className="dash-badge-indigo shrink-0 rounded px-1 py-0 text-[10px] font-medium">
+                              DEF
+                            </span>
+                          ) : ref.verified ? (
+                            <span className="dash-badge-ready shrink-0 rounded px-1 py-0 text-[10px] font-medium">
+                              REF
+                            </span>
+                          ) : null}
                           <span className="truncate text-[#14131F]">{ref.snippet}</span>
                         </button>
                       </li>

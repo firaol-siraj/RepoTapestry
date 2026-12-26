@@ -34,6 +34,7 @@ export interface CodeSearchResponse {
   readonly tookMs: number;
   readonly totalMatches: number;
   readonly totalFiles: number;
+  readonly truncated?: boolean;
   readonly partial: {
     readonly repos: readonly PartialIndexingRepo[];
   };
@@ -73,6 +74,7 @@ export interface SymbolReferenceItem {
   readonly line: number;
   readonly snippet: string;
   readonly isDefinition: boolean;
+  readonly verified?: boolean;
 }
 
 export interface SymbolReferenceGroup {
@@ -84,11 +86,14 @@ export interface SymbolReferenceGroup {
 
 export interface SymbolReferencesResponse {
   readonly repo: string;
+  readonly commit?: string | null;
   readonly symbol: string;
   readonly kind: string;
   readonly definedAtLine: number | null;
   readonly totalReferences: number;
+  readonly verifiedReferences?: number;
   readonly totalFiles: number;
+  readonly truncated?: boolean;
   readonly groups: readonly SymbolReferenceGroup[];
 }
 
@@ -110,7 +115,7 @@ export interface CodeSearchQueryParams {
   readonly repos: readonly string[];
   readonly langs: readonly string[];
   readonly path: string;
-  readonly branch: string;
+  readonly branch: string | readonly string[];
   readonly caseSensitive: boolean;
   readonly regex: boolean;
   readonly cursor?: string | null;
