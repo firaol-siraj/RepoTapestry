@@ -164,6 +164,9 @@ export function createPostgresSignupRateLimitStore(
           counts.push(rows[0].count);
         }
         return counts;
+      }, {
+        maxWait: 10_000,
+        timeout: 15_000,
       });
     },
   };
