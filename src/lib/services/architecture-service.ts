@@ -309,6 +309,7 @@ export async function getArchitectureGraphForUser(
         bandLayer: layer === "Unassigned" ? "Data" : layer,
         fileCount: 1,
         path: sym.filePath,
+        kind: sym.kind,
         truncated: totalSymbols > cappedSymbols.length,
       };
     });

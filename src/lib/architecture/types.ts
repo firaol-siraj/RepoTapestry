@@ -9,6 +9,7 @@ export interface ArchitectureGraphNode {
   readonly bandLayer: Exclude<ArchitectureLayer, "Unassigned">;
   readonly fileCount: number;
   readonly path: string;
+  readonly kind?: string;
   readonly inferred?: boolean;
   readonly truncated?: boolean;
 }
