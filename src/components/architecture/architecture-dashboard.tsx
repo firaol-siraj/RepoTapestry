@@ -1,12 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import {
   ArrowRight,
+  BookOpen,
   ChevronDown,
-  Code2,
   GitBranch,
   GitCompare,
   Maximize2,
@@ -14,11 +13,17 @@ import {
   Minus,
   PanelRight,
   Plus,
-  Route,
   Search,
-  Sparkles,
-  X,
 } from "lucide-react";
+import {
+  ALL_LAYERS,
+  formatSymbolKind,
+  getEdgeTypeLabel,
+  LAYER_META,
+} from "@/components/architecture/architecture-constants";
+import { ArchitectureInspector } from "@/components/architecture/architecture-inspector";
+import { ArchitectureLegend } from "@/components/architecture/architecture-legend";
+import { ArchitectureOnboarding } from "@/components/architecture/architecture-onboarding";
 import {
   DashboardHeader,
   DashboardSearchDialog,
@@ -75,33 +80,7 @@ interface EdgeGeometry {
   readonly edge: ArchitectureGraphEdge;
 }
 
-function renderSnippetTokens(text: string) {
-  const tokens = text.split(/(\b(?:const|await|let|var|function|return|import|from|export|async)\b|'[^']*'|"[^"]*"|\.[A-Za-z_][A-Za-z0-9_]*)/g);
-  return tokens.map((part, idx) => {
-    if (/^(const|await|let|var|function|return|import|from|export|async)$/.test(part)) {
-      return (
-        <span key={idx} className="code-kw">
-          {part}
-        </span>
-      );
-    }
-    if (part.startsWith("'") || part.startsWith('"')) {
-      return (
-        <span key={idx} className="code-str">
-          {part}
-        </span>
-      );
-    }
-    if (part.startsWith(".")) {
-      return (
-        <span key={idx} className="code-fn">
-          {part}
-        </span>
-      );
-    }
-    return <span key={idx}>{part}</span>;
-  });
-}
+const ONBOARDING_STORAGE_KEY = "repotapestry:arch-onboarding-dismissed:v1";
 
 function synthesizeModuleDetail(
   node: ArchitectureGraphNode,
@@ -239,12 +218,7 @@ export function ArchitectureDashboard({
 
   const [depth, setDepth] = useState<ArchitectureDepth>(graph.depth);
   const [symbolsLimit, setSymbolsLimit] = useState(40);
-  const [enabledLayers, setEnabledLayers] = useState<BandLayer[]>([
-    "UI",
-    "API",
-    "Service",
-    "Data",
-  ]);
+  const [enabledLayers, setEnabledLayers] = useState<ArchitectureLayer[]>([...ALL_LAYERS]);
   const [selectedOnly, setSelectedOnly] = useState(initialOnly);
   const [moduleQuery, setModuleQuery] = useState(initialModuleQuery);
   const [selectedNodeId, setSelectedNodeId] = useState<string>(
@@ -259,10 +233,49 @@ export function ArchitectureDashboard({
     useState<ArchitectureEdgeDetailResponse | null>(null);
   const [isGraphLoading, setIsGraphLoading] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [legendOpen, setLegendOpen] = useState(false);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
+  const [desktopInspectorOpen, setDesktopInspectorOpen] = useState(true);
   const [tabletInspectorOpen, setTabletInspectorOpen] = useState(false);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
+
+  const onboardingDismissed = useSyncExternalStore(
+    (onStoreChange) => {
+      window.addEventListener("storage", onStoreChange);
+      window.addEventListener("arch-onboarding-change", onStoreChange);
+      return () => {
+        window.removeEventListener("storage", onStoreChange);
+        window.removeEventListener("arch-onboarding-change", onStoreChange);
+      };
+    },
+    () => {
+      try {
+        return window.localStorage.getItem(ONBOARDING_STORAGE_KEY) === "1";
+      } catch {
+        return false;
+      }
+    },
+    () => true,
+  );
+
+  const dismissOnboarding = useCallback(() => {
+    try {
+      window.localStorage.setItem(ONBOARDING_STORAGE_KEY, "1");
+      window.dispatchEvent(new Event("arch-onboarding-change"));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const showOnboarding = useCallback(() => {
+    try {
+      window.localStorage.removeItem(ONBOARDING_STORAGE_KEY);
+      window.dispatchEvent(new Event("arch-onboarding-change"));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -292,11 +305,27 @@ export function ArchitectureDashboard({
     }
 
     return graph.nodes.filter((node) => {
-      if (!enabledSet.has(node.bandLayer)) return false;
+      if (!enabledSet.has(node.layer)) return false;
       if (selectedOnly && selectedNodeId && !neighborIds.has(node.id)) return false;
       return true;
     });
   }, [enabledLayers, graph.edges, graph.nodes, selectedNodeId, selectedOnly]);
+
+  const connectedNodeRoles = useMemo(() => {
+    const roles = new Map<string, "dependsOn" | "usedBy" | "both">();
+    if (!selectedNodeId) return roles;
+    for (const edge of graph.edges) {
+      if (edge.from === selectedNodeId && edge.to !== selectedNodeId) {
+        const prev = roles.get(edge.to);
+        roles.set(edge.to, prev === "usedBy" || prev === "both" ? "both" : "dependsOn");
+      }
+      if (edge.to === selectedNodeId && edge.from !== selectedNodeId) {
+        const prev = roles.get(edge.from);
+        roles.set(edge.from, prev === "dependsOn" || prev === "both" ? "both" : "usedBy");
+      }
+    }
+    return roles;
+  }, [graph.edges, selectedNodeId]);
 
   const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((n) => n.id)), [visibleNodes]);
 
@@ -396,7 +425,7 @@ export function ArchitectureDashboard({
       window.cancelAnimationFrame(frame);
       window.removeEventListener("resize", recomputeEdges);
     };
-  }, [recomputeEdges, sidebarCollapsed, tabletInspectorOpen]);
+  }, [recomputeEdges, sidebarCollapsed, tabletInspectorOpen, desktopInspectorOpen, onboardingDismissed]);
 
   const fitToView = useCallback(() => {
     setZoom(1);
@@ -539,6 +568,9 @@ export function ArchitectureDashboard({
     async (nextDepth: ArchitectureDepth, nextRef: string, nextLimit: number) => {
       if (useFixture) return;
       setIsGraphLoading(true);
+      setSelectedEdgeId(null);
+      setActivePath(null);
+      setTraceNoPath(false);
       try {
         const sp = new URLSearchParams({
           ref: nextRef,
@@ -552,6 +584,9 @@ export function ArchitectureDashboard({
         if (res.ok) {
           const next = (await res.json()) as ArchitectureGraphResponse;
           setGraph(next);
+          if (!next.nodes.some((n) => n.id === selectedNodeId)) {
+            setSelectedNodeId(next.nodes[0]?.id ?? "");
+          }
         }
       } finally {
         setIsGraphLoading(false);
@@ -560,7 +595,7 @@ export function ArchitectureDashboard({
     [graph.repositoryId, selectedNodeId, useFixture],
   );
 
-  function toggleLayer(layer: BandLayer) {
+  function toggleLayer(layer: ArchitectureLayer) {
     setEnabledLayers((curr) => {
       if (curr.includes(layer)) {
         if (curr.length === 1) return curr;
@@ -573,22 +608,19 @@ export function ArchitectureDashboard({
   function handleSelectNode(nodeId: string) {
     setSelectedNodeId(nodeId);
     setSelectedEdgeId(null);
+    setDesktopInspectorOpen(true);
     setMobileInspectorOpen(true);
     setTabletInspectorOpen(true);
   }
 
   function handleSelectEdge(edgeId: string) {
     setSelectedEdgeId(edgeId);
+    setDesktopInspectorOpen(true);
     setMobileInspectorOpen(true);
     setTabletInspectorOpen(true);
   }
 
   const repoShortName = graph.repo.split("/")[1] ?? graph.repo;
-  const openSourceHref = moduleDetail?.evidence.path
-    ? `/dashboard/search?repo=${encodeURIComponent(graph.repo)}&file=${encodeURIComponent(moduleDetail.evidence.path)}${moduleDetail.evidence.line ? `&line=${moduleDetail.evidence.line}` : ""}`
-    : `/dashboard/search?repo=${encodeURIComponent(graph.repo)}&path=${encodeURIComponent(moduleDetail?.path ?? "")}`;
-
-  const askHref = `/dashboard/investigations?workspace=${encodeURIComponent(workspaceId ?? "")}&repo=${encodeURIComponent(graph.repo)}&q=${encodeURIComponent(`Explain ${moduleDetail?.name ?? graph.repo} (${moduleDetail?.evidence.path ?? moduleDetail?.path ?? ""}${moduleDetail?.evidence.line ? `:${moduleDetail.evidence.line}` : ""}).`)}`;
 
   const mobileMenuButton = (
     <button
@@ -616,7 +648,7 @@ export function ArchitectureDashboard({
 
   return (
     <div
-      className={`dashboard-page flex min-h-screen bg-[#F7F7FA] text-[#14131F] lg:h-screen lg:overflow-hidden ${fontClassName}`}
+      className={`dashboard-page flex min-h-screen bg-[#F7F7FA] text-[#14131F] ${fontClassName}`}
     >
       <DashboardSidebar
         user={user}
@@ -648,7 +680,7 @@ export function ArchitectureDashboard({
       />
 
       <div
-        className={`flex min-w-0 flex-1 flex-col transition-[padding] duration-200 lg:h-screen lg:overflow-hidden ${
+        className={`flex min-w-0 flex-1 flex-col transition-[padding] duration-200 ${
           sidebarCollapsed ? "lg:pl-[76px]" : "lg:pl-[300px]"
         }`}
       >
@@ -663,20 +695,25 @@ export function ArchitectureDashboard({
           compactSearch
         />
 
-        <main className="mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 flex-col gap-2 px-4 py-2 sm:px-6 lg:overflow-hidden lg:px-8">
-          {/* 3.1 Unified toolbar (hidden <768px, md:flex) */}
+        <main className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-2.5 px-4 py-3 sm:px-6 lg:px-8">
+          {/* 3.1 Grouped architecture toolbar (hidden <768px, md:flex) */}
           <section
             aria-label="Architecture controls"
-            className="dash-card hidden shrink-0 items-center justify-between gap-2 px-2 py-1 md:flex"
+            className="dash-card hidden shrink-0 flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 md:flex"
           >
-            {/* Left group */}
-            <div className="flex items-center gap-2">
+            {/* Group 1: Repository context & Graph depth */}
+            <div className="flex flex-wrap items-center gap-2">
               <div className="relative">
                 <button
                   type="button"
                   aria-expanded={revMenuOpen}
+                  title={
+                    graph.indexedAt
+                      ? `Indexed snapshot (${new Date(graph.indexedAt).toLocaleString()})`
+                      : "Branch and commit snapshot"
+                  }
                   onClick={() => setRevMenuOpen((c) => !c)}
-                  className="inline-flex items-center gap-1 rounded-[6px] border border-[#E5E3EE] bg-[#F5F2FF] px-2 py-0.5 font-rt-mono text-[12px] leading-[16px] font-medium text-[#14131F] hover:border-[#C7CBF7]"
+                  className="inline-flex items-center gap-1.5 rounded-[6px] border border-[#E5E3EE] bg-[#F5F2FF] px-2 py-1 font-rt-mono text-[12px] leading-[16px] font-medium text-[#14131F] transition-colors hover:border-[#C7CBF7] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A2FC9]"
                 >
                   <GitBranch aria-hidden="true" className="h-3.5 w-3.5 text-[#5D5C70]" />
                   <span>
@@ -685,19 +722,36 @@ export function ArchitectureDashboard({
                   <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 text-[#5D5C70]" />
                 </button>
                 {revMenuOpen ? (
-                  <div className="absolute left-0 top-full z-40 mt-1.5 w-56 rounded-[12px] border border-[#E5E3EE] bg-white p-1.5 shadow-lg">
+                  <div className="absolute left-0 top-full z-40 mt-1.5 w-60 rounded-[12px] border border-[#E5E3EE] bg-white p-1.5 shadow-lg">
+                    <p className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#5D5C70]">
+                      Indexed snapshots
+                    </p>
                     {revisions.length ? (
-                      revisions.map((rev) => (
-                        <button
-                          key={rev.id}
-                          type="button"
-                          onClick={() => setRevMenuOpen(false)}
-                          className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left font-rt-mono text-xs text-[#14131F] hover:bg-[#F7F7FA]"
-                        >
-                          <span>{rev.branch ?? "HEAD"}</span>
-                          <span className="text-[#5D5C70]">{rev.commitSha.slice(0, 7)}</span>
-                        </button>
-                      ))
+                      revisions.map((rev) => {
+                        const targetRef = rev.branch ?? rev.commitSha;
+                        const isCurrent =
+                          rev.commitSha === graph.commit || targetRef === graph.ref;
+                        return (
+                          <button
+                            key={rev.id}
+                            type="button"
+                            onClick={() => {
+                              setRevMenuOpen(false);
+                              if (!useFixture) {
+                                void reloadGraph(depth, targetRef, symbolsLimit);
+                              }
+                            }}
+                            className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left font-rt-mono text-xs transition-colors ${
+                              isCurrent
+                                ? "bg-[#EEF0FF] text-[#2A2FC9]"
+                                : "text-[#14131F] hover:bg-[#F7F7FA]"
+                            }`}
+                          >
+                            <span className="truncate">{rev.branch ?? "HEAD"}</span>
+                            <span className="text-[#5D5C70]">{rev.commitSha.slice(0, 7)}</span>
+                          </button>
+                        );
+                      })
                     ) : (
                       <p className="px-2 py-2 text-xs text-[#5D5C70]">No other revisions stored.</p>
                     )}
@@ -705,72 +759,91 @@ export function ArchitectureDashboard({
                 ) : null}
               </div>
 
-              <span aria-hidden="true" className="h-4 w-px bg-[#C6C5D8]" />
+              <span aria-hidden="true" className="h-4 w-px bg-[#E5E3EE]" />
 
               <div
                 role="tablist"
-                aria-label="Graph depth"
-                className="flex items-center gap-0.5 rounded-[12px] border border-[#E5E3EE] bg-[#EFECF9] p-0.5"
+                aria-label="Graph view mode"
+                className="flex items-center gap-0.5 rounded-[8px] border border-[#E5E3EE] bg-[#EFECF9] p-0.5"
               >
-                {(["modules", "symbols"] as const).map((tab) => {
-                  const active = depth === tab;
+                {(
+                  [
+                    {
+                      id: "modules" as const,
+                      label: "Modules",
+                      title: "Explore the major architectural groups and how they depend on each other.",
+                    },
+                    {
+                      id: "symbols" as const,
+                      label: "Symbols",
+                      title: "Explore individual functions, classes, components, and other code elements and their relationships.",
+                    },
+                  ] as const
+                ).map((tab) => {
+                  const active = depth === tab.id;
                   return (
                     <button
-                      key={tab}
+                      key={tab.id}
                       type="button"
                       role="tab"
                       aria-selected={active}
+                      title={tab.title}
                       onClick={() => {
-                        setDepth(tab);
-                        void reloadGraph(tab, graph.ref, symbolsLimit);
+                        setDepth(tab.id);
+                        void reloadGraph(tab.id, graph.ref, symbolsLimit);
                       }}
-                      className={`rounded-[6px] px-2 py-0.5 text-[12px] leading-[16px] font-medium capitalize transition-colors ${
+                      className={`rounded-[6px] px-2.5 py-0.5 text-[12px] leading-[16px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A2FC9] ${
                         active
                           ? "bg-white text-[#14131F] shadow-[0_1px_2px_rgba(20,19,31,0.06)]"
                           : "text-[#5D5C70] hover:text-[#14131F]"
                       }`}
                     >
-                      {tab}
+                      {tab.label}
                     </button>
                   );
                 })}
               </div>
             </div>
 
-            {/* Center group */}
-            <div className="flex items-center gap-1">
-              {BANDS.map((band) => {
-                const on = enabledLayers.includes(band.id);
+            {/* Group 2: Layer & focus filters */}
+            <div className="flex flex-wrap items-center gap-1">
+              {ALL_LAYERS.map((layerId) => {
+                const meta = LAYER_META[layerId];
+                const on = enabledLayers.includes(layerId);
                 return (
                   <button
-                    key={band.id}
+                    key={layerId}
                     type="button"
                     aria-pressed={on}
-                    onClick={() => toggleLayer(band.id)}
-                    className={`inline-flex items-center gap-1 rounded-[6px] border border-[#E5E3EE] bg-white px-1.5 py-0.5 text-[12px] leading-[16px] font-medium transition-colors ${
-                      on ? "text-[#14131F]" : "text-[#5D5C70]/60"
+                    title={meta.description}
+                    onClick={() => toggleLayer(layerId)}
+                    className={`inline-flex items-center gap-1.5 rounded-[6px] border px-2 py-0.5 text-[12px] leading-[16px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A2FC9] ${
+                      on
+                        ? "border-[#E5E3EE] bg-white text-[#14131F] hover:border-[#C7CBF7]"
+                        : "border-transparent bg-[#F4F3FA] text-[#5D5C70]/60 hover:text-[#5D5C70]"
                     }`}
                   >
                     <span
                       aria-hidden="true"
                       className="h-2 w-2 rounded-full"
                       style={{
-                        backgroundColor: LAYER_DOT_COLOR[band.id],
-                        opacity: on ? 1 : 0.45,
+                        backgroundColor: meta.dotColor,
+                        opacity: on ? 1 : 0.35,
                       }}
                     />
-                    <span>{band.id}</span>
+                    <span>{meta.shortLabel}</span>
                   </button>
                 );
               })}
 
-              <span aria-hidden="true" className="mx-1 h-4 w-px bg-[#C6C5D8]" />
+              <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-[#E5E3EE]" />
 
               <button
                 type="button"
                 aria-pressed={selectedOnly}
+                title="Show only the selected node and its direct connections"
                 onClick={() => setSelectedOnly((c) => !c)}
-                className={`rounded-[6px] border px-2 py-0.5 text-[12px] leading-[16px] font-medium transition-colors ${
+                className={`rounded-[6px] border px-2 py-0.5 text-[12px] leading-[16px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A2FC9] ${
                   selectedOnly
                     ? "dash-badge-indigo"
                     : "border-[#E5E3EE] bg-white text-[#5D5C70] hover:text-[#14131F]"
@@ -780,8 +853,8 @@ export function ArchitectureDashboard({
               </button>
             </div>
 
-            {/* Right group */}
-            <div className="flex items-center gap-1">
+            {/* Group 3: Search, Canvas zoom, Compare & Guide */}
+            <div className="flex items-center gap-1.5">
               <div className="relative">
                 <Search
                   aria-hidden="true"
@@ -799,8 +872,8 @@ export function ArchitectureDashboard({
                       setModuleQuery("");
                     }
                   }}
-                  placeholder="Search modules"
-                  aria-label="Search modules"
+                  placeholder={depth === "symbols" ? "Search symbols" : "Search modules"}
+                  aria-label={depth === "symbols" ? "Search symbols" : "Search modules"}
                   className="w-[144px] rounded-[6px] border border-[#E5E3EE] bg-white py-0.5 pl-7 pr-2 font-rt-mono text-[12px] leading-[16px] text-[#14131F] outline-none placeholder:text-[#5D5C70]/70 focus:border-[#2A2FC9]"
                 />
               </div>
@@ -809,6 +882,7 @@ export function ArchitectureDashboard({
                 <button
                   type="button"
                   aria-label="Zoom out"
+                  title="Zoom out (-)"
                   onClick={() => setZoom((z) => Math.max(0.4, Number((z - 0.15).toFixed(2))))}
                   className="px-1.5 py-0.5 text-[#5D5C70] hover:text-[#14131F]"
                 >
@@ -817,6 +891,7 @@ export function ArchitectureDashboard({
                 <button
                   type="button"
                   aria-label="Zoom in"
+                  title="Zoom in (+)"
                   onClick={() => setZoom((z) => Math.min(2, Number((z + 0.15).toFixed(2))))}
                   className="px-1.5 py-0.5 text-[#5D5C70] hover:text-[#14131F]"
                 >
@@ -825,6 +900,7 @@ export function ArchitectureDashboard({
                 <button
                   type="button"
                   aria-label="Fit to view"
+                  title="Fit to view (0)"
                   onClick={fitToView}
                   className="px-1.5 py-0.5 text-[#5D5C70] hover:text-[#14131F]"
                 >
@@ -835,18 +911,46 @@ export function ArchitectureDashboard({
               <button
                 type="button"
                 disabled={!workspaceId || !graph.repositoryId || revisions.length < 2}
-                title={revisions.length < 2 ? "Index at least two revisions to compare architecture" : "Compare indexed architecture revisions"}
+                title={
+                  revisions.length < 2
+                    ? "Index at least two revisions to compare architecture"
+                    : "Compare indexed architecture revisions"
+                }
                 onClick={() => {
                   if (!workspaceId || !graph.repositoryId) return;
-                  router.push(`/dashboard/evolution?workspace=${encodeURIComponent(workspaceId)}&repo=${encodeURIComponent(graph.repositoryId)}&compare=1`);
+                  router.push(
+                    `/dashboard/evolution?workspace=${encodeURIComponent(workspaceId)}&repo=${encodeURIComponent(graph.repositoryId)}&compare=1`,
+                  );
                 }}
                 className="inline-flex items-center gap-1 rounded-[6px] border border-[#E5E3EE] bg-white px-2 py-0.5 text-[12px] leading-[16px] font-medium text-[#5D5C70] transition-colors hover:bg-[#F4F3FA] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <GitCompare aria-hidden="true" className="h-3.5 w-3.5" />
                 <span>Compare</span>
               </button>
+
+              <button
+                type="button"
+                aria-expanded={legendOpen}
+                onClick={() => setLegendOpen((c) => !c)}
+                title="Open Architecture Guide & Legend"
+                className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[12px] leading-[16px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A2FC9] ${
+                  legendOpen
+                    ? "dash-badge-indigo"
+                    : "border-[#E5E3EE] bg-white text-[#14131F] hover:bg-[#F4F3FA]"
+                }`}
+              >
+                <BookOpen aria-hidden="true" className="h-3.5 w-3.5 text-[#2A2FC9]" />
+                <span>Guide</span>
+              </button>
             </div>
           </section>
+
+          {!onboardingDismissed ? (
+            <ArchitectureOnboarding
+              onDismiss={dismissOnboarding}
+              onOpenLegend={() => setLegendOpen(true)}
+            />
+          ) : null}
 
           {loadError ? (
             <div role="alert" className="dash-card border-[#FECACA] bg-[#FEF2F2] px-4 py-2 text-xs text-[#991B1B]">
@@ -898,12 +1002,30 @@ export function ArchitectureDashboard({
             <div
               role="status"
               aria-live="polite"
-              className="dash-badge-indigo flex shrink-0 items-center justify-between rounded-[12px] px-3 py-1 text-xs"
+              className="dash-badge-indigo flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[12px] px-3 py-1.5 text-xs"
             >
-              <span>
-                Dependency path: <strong className="font-rt-mono">{activePath.hops}</strong>{" "}
-                {activePath.hops === 1 ? "hop" : "hops"}
-              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-medium">
+                  Path ({activePath.hops} {activePath.hops === 1 ? "hop" : "hops"}):
+                </span>
+                {activePath.nodeIds.map((nid, idx) => {
+                  const node = graph.nodes.find((n) => n.id === nid);
+                  return (
+                    <span key={nid} className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectNode(nid)}
+                        className="rounded bg-white/90 px-1.5 py-0.5 font-rt-mono text-[11px] font-medium text-[#14131F] hover:text-[#2A2FC9]"
+                      >
+                        {node?.name ?? nid}
+                      </button>
+                      {idx < activePath.nodeIds.length - 1 ? (
+                        <ArrowRight aria-hidden="true" className="h-3 w-3 text-[#2A2FC9]" />
+                      ) : null}
+                    </span>
+                  );
+                })}
+              </div>
               <button
                 type="button"
                 onClick={() => setActivePath(null)}
@@ -918,7 +1040,7 @@ export function ArchitectureDashboard({
               aria-live="polite"
               className="dash-badge-amber flex shrink-0 items-center justify-between rounded-[12px] px-3 py-1 text-xs"
             >
-              <span>No dependency path found</span>
+              <span>No directed dependency path found between these nodes.</span>
               <button
                 type="button"
                 onClick={() => setTraceNoPath(false)}
@@ -929,10 +1051,14 @@ export function ArchitectureDashboard({
             </div>
           ) : null}
 
-          {/* 2.4 Asymmetric two-column workspace (70% graph / 30% inspector) */}
-          <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[70fr_30fr]">
-            {/* 4.1 Left column: Strata architecture graph (~70%) */}
-            <section className="flex min-h-0 min-w-0 flex-col lg:h-full" aria-label="Architecture graph">
+          {/* 2.4 Asymmetric two-column workspace (graph / collapsible inspector) */}
+          <div
+            className={`grid flex-1 grid-cols-1 items-start gap-4 ${
+              desktopInspectorOpen ? "lg:grid-cols-[minmax(0,1fr)_360px]" : "lg:grid-cols-1"
+            }`}
+          >
+            {/* 4.1 Left column: Strata architecture graph */}
+            <section className="flex min-w-0 flex-col" aria-label="Architecture graph">
               {/* Desktop / Tablet Strata Viewport (>=768px) */}
               <div
                 id="strata-viewport"
@@ -961,209 +1087,360 @@ export function ArchitectureDashboard({
                     setZoom((z) => Math.max(0.4, Math.min(2, Number((z + delta).toFixed(2)))));
                   }
                 }}
-                className={`dash-card relative hidden min-h-0 flex-1 flex-col overflow-hidden transition-opacity duration-150 md:flex ${
+                className={`dash-card relative hidden min-h-[560px] flex-1 flex-col overflow-hidden transition-opacity duration-150 md:flex ${
                   isGraphLoading ? "opacity-60" : "opacity-100"
                 }`}
               >
-                <div
-                  id="strata-stage"
-                  ref={stageRef}
-                  style={{
-                    transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-                    transformOrigin: "top left",
-                  }}
-                  className="relative h-full w-full min-w-[700px] flex-1"
-                >
-                  <div className="grid h-full grid-rows-4">
-                    {BANDS.map((band, bandIdx) => {
-                      const bandEnabled = enabledLayers.includes(band.id);
-                      const bandNodes = visibleNodes.filter((n) => n.bandLayer === band.id);
-                      return (
-                        <div
-                          key={band.id}
-                          data-layer-row={band.id}
-                          data-strata-bg="true"
-                          className={`grid grid-cols-[88px_1fr] items-center gap-4 px-4 ${band.bandClass} ${
-                            bandIdx < 3 ? "border-b border-[#E5E3EE]/60" : ""
-                          } ${bandEnabled ? "opacity-100" : "opacity-30"} transition-opacity duration-200`}
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              aria-hidden="true"
-                              className="h-2 w-2 shrink-0 rounded-full"
-                              style={{ backgroundColor: LAYER_DOT_COLOR[band.id] }}
-                            />
-                            <span className="text-[12px] leading-[16px] font-semibold uppercase tracking-[0.1em] text-[#5D5C70]">
-                              {band.label}
-                            </span>
-                          </div>
-
-                          <div
-                            data-strata-bg="true"
-                            className={`relative z-30 flex flex-wrap items-center justify-center ${
-                              band.id === "API" ? "gap-12" : "gap-8"
-                            }`}
-                          >
-                            {bandNodes.map((node) => {
-                              const isSelected = node.id === selectedNodeId;
-                              const isDimmed =
-                                (matchingNodeIds && !matchingNodeIds.has(node.id)) ||
-                                (activePath && !activePath.nodeIds.includes(node.id));
-                              return (
-                                <button
-                                  key={node.id}
-                                  ref={(el) => {
-                                    nodeRefs.current[node.id] = el;
-                                  }}
-                                  type="button"
-                                  onClick={() => handleSelectNode(node.id)}
-                                  onMouseEnter={() => setHoveredNodeId(node.id)}
-                                  onMouseLeave={() => setHoveredNodeId(null)}
-                                  aria-label={`${node.name}, ${node.layer} layer, ${node.fileCount} files`}
-                                  aria-pressed={isSelected}
-                                  title={`${node.path} · ${node.fileCount} files`}
-                                  className={`strata-node min-w-[164px] px-4 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A2FC9] ${
-                                    isSelected ? "strata-node-selected" : ""
-                                  } ${node.inferred ? "border-dashed" : ""} ${
-                                    isDimmed ? "opacity-30" : "opacity-100"
-                                  }`}
-                                >
-                                  <span className="flex items-center justify-between gap-2">
-                                    <span
-                                      className={`font-rt-mono text-[12px] leading-[16px] font-semibold ${
-                                        isSelected ? "text-[#2A2FC9]" : "text-[#14131F]"
-                                      }`}
-                                    >
-                                      {node.name}
-                                    </span>
-                                    <span
-                                      aria-hidden="true"
-                                      className="h-2 w-2 shrink-0 rounded-full"
-                                      style={{ backgroundColor: LAYER_DOT_COLOR[node.layer] }}
-                                    />
-                                  </span>
-                                  <span className="mt-0.5 block text-[13px] leading-[18px] text-[#5D5C70]">
-                                    {node.fileCount} {node.fileCount === 1 ? "file" : "files"} ·{" "}
-                                    {node.layer}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      );
-                    })}
+                {/* Mode context pill & collapsed inspector restore button */}
+                <div className="pointer-events-none absolute left-3 right-3 top-2.5 z-30 flex items-center justify-between gap-2">
+                  <div className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-[#E5E3EE] bg-white/95 px-2.5 py-1 text-[11px] text-[#5D5C70] shadow-xs">
+                    <span className="font-semibold text-[#14131F]">
+                      {depth === "symbols" ? "Symbols view" : "Modules view"}
+                    </span>
+                    <span aria-hidden="true" className="text-[#C6C5D8]">·</span>
+                    <span className="hidden sm:inline">
+                      {depth === "symbols"
+                        ? "Individual code elements and their direct calls, imports, and references"
+                        : "Logical directory groups and architectural dependencies"}
+                    </span>
+                    <span className="font-rt-mono text-[10px] text-[#5D5C70]">
+                      ({visibleNodes.length} {depth === "symbols" ? "symbols" : "modules"})
+                    </span>
                   </div>
 
-                  {/* SVG edge overlay */}
-                  <svg
-                    id="strata-edges-svg"
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 z-20 h-full w-full overflow-visible"
-                  >
-                    <defs>
-                      <marker
-                        id="arrow-indigo"
-                        viewBox="0 0 10 10"
-                        refX="9"
-                        refY="5"
-                        markerWidth="6"
-                        markerHeight="6"
-                        orient="auto-start-reverse"
-                      >
-                        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2A2FC9" />
-                      </marker>
-                      <marker
-                        id="arrow-muted"
-                        viewBox="0 0 10 10"
-                        refX="9"
-                        refY="5"
-                        markerWidth="6"
-                        markerHeight="6"
-                        orient="auto-start-reverse"
-                      >
-                        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#9A98B2" />
-                      </marker>
-                      <marker
-                        id="arrow-selected"
-                        viewBox="0 0 10 10"
-                        refX="9"
-                        refY="5"
-                        markerWidth="6"
-                        markerHeight="6"
-                        orient="auto-start-reverse"
-                      >
-                        <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#14131F" />
-                      </marker>
-                    </defs>
-
-                    {edgeGeometries.map((g) => {
-                      const stroke = g.selected
-                        ? "#14131F"
-                        : g.active
-                          ? "#2A2FC9"
-                          : "#9A98B2";
-                      const baseWidth = g.selected ? 2.2 : g.active ? 1.75 : 1.35;
-                      const strokeWidth = hoveredEdgeId === g.id ? baseWidth + 0.5 : baseWidth;
-                      const opacity = g.dimmed ? 0.3 : g.selected ? 1 : g.active ? 0.92 : 0.72;
-                      const markerEnd = g.selected
-                        ? "url(#arrow-selected)"
-                        : g.active
-                          ? "url(#arrow-indigo)"
-                          : "url(#arrow-muted)";
-
-                      return (
-                        <g key={g.id}>
-                          {/* 2px canvas-colored halo so crossing edges separate cleanly */}
-                          <path
-                            d={g.d}
-                            fill="none"
-                            stroke="#F7F7FA"
-                            strokeWidth={strokeWidth + 2}
-                            strokeLinecap="round"
-                            opacity={g.dimmed ? 0.25 : 0.85}
-                          />
-                          <path
-                            d={g.d}
-                            fill="none"
-                            stroke={stroke}
-                            strokeWidth={strokeWidth}
-                            strokeDasharray={g.inferred ? "5 4" : undefined}
-                            opacity={opacity}
-                            markerEnd={markerEnd}
-                          />
-                          <path
-                            d={g.d}
-                            fill="none"
-                            stroke="transparent"
-                            strokeWidth={14}
-                            className="strata-edge-hit pointer-events-auto cursor-pointer"
-                            onMouseEnter={() => setHoveredEdgeId(g.id)}
-                            onMouseLeave={() => setHoveredEdgeId(null)}
-                            onClick={() => handleSelectEdge(g.id)}
-                          />
-                        </g>
-                      );
-                    })}
-                  </svg>
+                  {!desktopInspectorOpen ? (
+                    <button
+                      type="button"
+                      onClick={() => setDesktopInspectorOpen(true)}
+                      className="pointer-events-auto hidden items-center gap-1.5 rounded-full border border-[#C7CBF7] bg-[#EEF0FF] px-3 py-1 text-[11px] font-medium text-[#2A2FC9] shadow-xs transition-colors hover:bg-[#E0E4FF] lg:inline-flex"
+                    >
+                      <PanelRight aria-hidden="true" className="h-3.5 w-3.5" />
+                      <span>Open inspector</span>
+                    </button>
+                  ) : null}
                 </div>
 
-                {/* Bottom legend bar */}
-                <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[#E5E3EE] bg-white px-4 py-1 text-[13px] leading-[18px] text-[#5D5C70]">
-                  <div className="flex items-center gap-4">
-                    <span className="inline-flex items-center gap-2">
-                      <span className="h-[2px] w-5 bg-[#2A2FC9]" />
-                      <span>Verified dependency</span>
-                    </span>
-                    <span className="inline-flex items-center gap-2">
-                      <span className="h-[2px] w-5 border-t-2 border-dashed border-[#2A2FC9]" />
-                      <span>Inferred relationship</span>
-                    </span>
+                <ArchitectureLegend
+                  open={legendOpen}
+                  onClose={() => setLegendOpen(false)}
+                  onShowOnboarding={showOnboarding}
+                />
+
+                {visibleNodes.length === 0 ? (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+                    <p className="text-[14px] font-semibold text-[#14131F]">
+                      No {depth === "symbols" ? "symbols" : "modules"} match the current filters
+                    </p>
+                    <p className="max-w-sm text-[12px] leading-[18px] text-[#5D5C70]">
+                      {depth === "symbols"
+                        ? "Try enabling more architectural layers, clearing Selected only, or switching back to Modules view."
+                        : "Enable one or more layer filters or clear Selected only to view the repository architecture."}
+                    </p>
+                    <div className="mt-2 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEnabledLayers([...ALL_LAYERS]);
+                          setSelectedOnly(false);
+                          setModuleQuery("");
+                        }}
+                        className="rounded-[8px] border border-[#E5E3EE] bg-white px-3 py-1.5 text-xs font-medium text-[#14131F] hover:bg-[#F4F3FA]"
+                      >
+                        Reset filters
+                      </button>
+                      {depth === "symbols" ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDepth("modules");
+                            void reloadGraph("modules", graph.ref, symbolsLimit);
+                          }}
+                          className="rounded-[8px] bg-[#2A2FC9] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#2226CA]"
+                        >
+                          Switch to Modules
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
-                  <span className="font-rt-mono text-[12px] leading-[16px] font-medium">
-                    {hoveredNodeId
-                      ? `${graph.nodes.find((n) => n.id === hoveredNodeId)?.path ?? ""}`
-                      : "Click any module or edge to inspect evidence"}
+                ) : (
+                  <div className="flex-1 overflow-auto">
+                    <div
+                      id="strata-stage"
+                      ref={stageRef}
+                      style={{
+                        transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                        transformOrigin: "top left",
+                      }}
+                      className="relative min-h-[516px] w-full min-w-[700px] pt-11"
+                    >
+                      <div className="flex min-h-[472px] flex-col">
+                        {BANDS.map((band, bandIdx) => {
+                          const bandEnabled =
+                            band.id === "Data"
+                              ? enabledLayers.includes("Data") || enabledLayers.includes("Unassigned")
+                              : enabledLayers.includes(band.id);
+                          const bandNodes = visibleNodes.filter((n) => n.bandLayer === band.id);
+                          return (
+                            <div
+                              key={band.id}
+                              data-layer-row={band.id}
+                              data-strata-bg="true"
+                              className={`grid min-h-[118px] flex-1 grid-cols-[88px_1fr] items-center gap-4 px-4 py-3 ${band.bandClass} ${
+                                bandIdx < 3 ? "border-b border-[#E5E3EE]/60" : ""
+                              } ${bandEnabled ? "opacity-100" : "opacity-30"} transition-opacity duration-200`}
+                            >
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                aria-hidden="true"
+                                className="h-2 w-2 shrink-0 rounded-full"
+                                style={{ backgroundColor: LAYER_DOT_COLOR[band.id] }}
+                              />
+                              <span className="text-[12px] leading-[16px] font-semibold uppercase tracking-[0.1em] text-[#5D5C70]">
+                                {band.label}
+                              </span>
+                            </div>
+
+                            <div
+                              data-strata-bg="true"
+                              className={`relative z-30 flex flex-wrap items-center justify-center ${
+                                band.id === "API" ? "gap-10" : "gap-6"
+                              }`}
+                            >
+                              {bandNodes.map((node) => {
+                                const isSelected = node.id === selectedNodeId;
+                                const relationRole = connectedNodeRoles.get(node.id);
+                                const isConnected = Boolean(relationRole);
+                                const isSearchMismatch = Boolean(
+                                  matchingNodeIds && !matchingNodeIds.has(node.id),
+                                );
+                                const isPathMismatch = Boolean(
+                                  activePath && !activePath.nodeIds.includes(node.id),
+                                );
+                                const isUnrelatedToSelected =
+                                  Boolean(selectedNodeId) &&
+                                  !isSelected &&
+                                  !isConnected &&
+                                  !matchingNodeIds &&
+                                  !activePath;
+                                const isDimmed =
+                                  isSearchMismatch || isPathMismatch || isUnrelatedToSelected;
+                                const layerMeta = LAYER_META[node.layer];
+
+                                return (
+                                  <button
+                                    key={node.id}
+                                    ref={(el) => {
+                                      nodeRefs.current[node.id] = el;
+                                    }}
+                                    type="button"
+                                    onClick={() => handleSelectNode(node.id)}
+                                    onMouseEnter={() => setHoveredNodeId(node.id)}
+                                    onMouseLeave={() => setHoveredNodeId(null)}
+                                    aria-label={`${node.name}, ${layerMeta.label} layer, ${
+                                      depth === "symbols"
+                                        ? formatSymbolKind(node.kind)
+                                        : `${node.fileCount} files`
+                                    }`}
+                                    aria-pressed={isSelected}
+                                    title={`${node.path} · ${
+                                      depth === "symbols"
+                                        ? formatSymbolKind(node.kind)
+                                        : `${node.fileCount} files`
+                                    }`}
+                                    className={`strata-node min-w-[168px] max-w-[230px] px-3.5 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A2FC9] ${
+                                      isSelected
+                                        ? "strata-node-selected"
+                                        : isConnected
+                                          ? "border-[#A5ACFA] bg-[#F8F8FF]/70"
+                                          : ""
+                                    } ${node.inferred ? "border-dashed" : ""} ${
+                                      isDimmed ? "opacity-35 hover:opacity-80" : "opacity-100"
+                                    }`}
+                                  >
+                                    <span className="flex items-center justify-between gap-2">
+                                      <span
+                                        className={`truncate font-rt-mono text-[12px] leading-[16px] font-semibold ${
+                                          isSelected ? "text-[#2A2FC9]" : "text-[#14131F]"
+                                        }`}
+                                      >
+                                        {node.name}
+                                      </span>
+                                      <span
+                                        aria-hidden="true"
+                                        className="h-2 w-2 shrink-0 rounded-full"
+                                        style={{ backgroundColor: layerMeta.dotColor }}
+                                      />
+                                    </span>
+                                    <span className="mt-0.5 flex items-center justify-between gap-2 text-[11px] leading-[16px] text-[#5D5C70]">
+                                      <span className="truncate">
+                                        {depth === "symbols"
+                                          ? `${formatSymbolKind(node.kind)} · ${layerMeta.label}`
+                                          : `${node.fileCount} ${node.fileCount === 1 ? "file" : "files"} · ${layerMeta.label}`}
+                                      </span>
+                                      {relationRole ? (
+                                        <span className="shrink-0 rounded bg-[#EEF0FF] px-1 py-0 text-[9px] font-semibold uppercase tracking-[0.04em] text-[#2A2FC9]">
+                                          {relationRole === "dependsOn"
+                                            ? "dep"
+                                            : relationRole === "usedBy"
+                                              ? "caller"
+                                              : "linked"}
+                                        </span>
+                                      ) : null}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* SVG edge overlay */}
+                    <svg
+                      id="strata-edges-svg"
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 z-20 h-full w-full overflow-visible"
+                    >
+                      <defs>
+                        <marker
+                          id="arrow-indigo"
+                          viewBox="0 0 10 10"
+                          refX="9"
+                          refY="5"
+                          markerWidth="6"
+                          markerHeight="6"
+                          orient="auto-start-reverse"
+                        >
+                          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2A2FC9" />
+                        </marker>
+                        <marker
+                          id="arrow-muted"
+                          viewBox="0 0 10 10"
+                          refX="9"
+                          refY="5"
+                          markerWidth="6"
+                          markerHeight="6"
+                          orient="auto-start-reverse"
+                        >
+                          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#9A98B2" />
+                        </marker>
+                        <marker
+                          id="arrow-selected"
+                          viewBox="0 0 10 10"
+                          refX="9"
+                          refY="5"
+                          markerWidth="6"
+                          markerHeight="6"
+                          orient="auto-start-reverse"
+                        >
+                          <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#14131F" />
+                        </marker>
+                      </defs>
+
+                      {edgeGeometries.map((g) => {
+                        const isHovered = hoveredEdgeId === g.id;
+                        const stroke = g.selected
+                          ? "#14131F"
+                          : g.active || isHovered
+                            ? "#2A2FC9"
+                            : "#9A98B2";
+                        const baseWidth = g.selected ? 2.2 : g.active ? 1.85 : 1.35;
+                        const strokeWidth = isHovered ? baseWidth + 0.65 : baseWidth;
+                        const opacity = isHovered
+                          ? 1
+                          : g.dimmed
+                            ? 0.22
+                            : g.selected
+                              ? 1
+                              : g.active
+                                ? 0.94
+                                : 0.72;
+                        const markerEnd = g.selected
+                          ? "url(#arrow-selected)"
+                          : g.active || isHovered
+                            ? "url(#arrow-indigo)"
+                            : "url(#arrow-muted)";
+
+                        return (
+                          <g key={g.id}>
+                            {/* 2px canvas-colored halo so crossing edges separate cleanly */}
+                            <path
+                              d={g.d}
+                              fill="none"
+                              stroke="#F7F7FA"
+                              strokeWidth={strokeWidth + 2}
+                              strokeLinecap="round"
+                              opacity={g.dimmed && !isHovered ? 0.2 : 0.85}
+                            />
+                            <path
+                              d={g.d}
+                              fill="none"
+                              stroke={stroke}
+                              strokeWidth={strokeWidth}
+                              strokeDasharray={g.inferred ? "5 4" : undefined}
+                              opacity={opacity}
+                              markerEnd={markerEnd}
+                            />
+                            <path
+                              d={g.d}
+                              fill="none"
+                              stroke="transparent"
+                              strokeWidth={14}
+                              className="strata-edge-hit pointer-events-auto cursor-pointer"
+                              onMouseEnter={() => setHoveredEdgeId(g.id)}
+                              onMouseLeave={() => setHoveredEdgeId(null)}
+                              onClick={() => handleSelectEdge(g.id)}
+                            />
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  </div>
+                  </div>
+                )}
+
+                {/* Bottom legend & live hover bar */}
+                <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[#E5E3EE] bg-white px-4 py-1.5 text-[12px] leading-[17px] text-[#5D5C70]">
+                  <div className="flex flex-wrap items-center gap-3.5">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-[2px] w-4 bg-[#2A2FC9]" />
+                      <span>Verified</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-[2px] w-4 border-t-2 border-dashed border-[#2A2FC9]" />
+                      <span>Inferred</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLegendOpen((c) => !c)}
+                      className="text-[11px] font-medium text-[#2A2FC9] hover:underline"
+                    >
+                      {legendOpen ? "Hide legend" : "Colors & line types"}
+                    </button>
+                  </div>
+                  <span className="truncate font-rt-mono text-[11px] leading-[16px] font-medium text-[#14131F]">
+                    {hoveredEdgeId
+                      ? (() => {
+                          const edge = graph.edges.find((e) => e.id === hoveredEdgeId);
+                          if (!edge) return "";
+                          const fromName =
+                            graph.nodes.find((n) => n.id === edge.from)?.name ?? edge.from;
+                          const toName =
+                            graph.nodes.find((n) => n.id === edge.to)?.name ?? edge.to;
+                          return `${fromName} → ${toName} · ${getEdgeTypeLabel(edge.type)} (${edge.count}) · Click to inspect`;
+                        })()
+                      : hoveredNodeId
+                        ? (() => {
+                            const node = graph.nodes.find((n) => n.id === hoveredNodeId);
+                            if (!node) return "";
+                            return `${node.path} · ${
+                              depth === "symbols"
+                                ? formatSymbolKind(node.kind)
+                                : `${node.fileCount} ${node.fileCount === 1 ? "file" : "files"}`
+                            }`;
+                          })()
+                        : "Click any node or connecting line to inspect evidence"}
                   </span>
                 </div>
               </div>
@@ -1189,8 +1466,11 @@ export function ArchitectureDashboard({
                             <span className="font-rt-mono text-[12px] leading-[16px] font-medium text-[#14131F]">
                               {node.name}
                             </span>
-                            <span className="text-[13px] leading-[18px] text-[#5D5C70]">
-                              {node.fileCount} files · {node.layer}
+                            <span className="text-[12px] leading-[18px] text-[#5D5C70]">
+                              {depth === "symbols"
+                                ? formatSymbolKind(node.kind)
+                                : `${node.fileCount} ${node.fileCount === 1 ? "file" : "files"}`}{" "}
+                              · {LAYER_META[node.layer].label}
                             </span>
                           </button>
                         ))}
@@ -1201,279 +1481,53 @@ export function ArchitectureDashboard({
               </div>
             </section>
 
-            {/* 4.2 Right column: contextual inspector (~30%) */}
+            {/* 4.2 Right column: contextual Architecture Inspector */}
             <aside
               id="architecture-inspector"
-              aria-label="Module and edge inspector"
-              className={`dash-card flex flex-col gap-4 overflow-y-auto p-4 lg:static lg:flex lg:h-full ${
+              aria-label="Architecture inspector"
+              className={`dash-card flex flex-col gap-4 overflow-y-auto p-4 lg:sticky lg:top-3 lg:max-h-[calc(100vh-24px)] ${
+                desktopInspectorOpen ? "lg:flex" : "lg:hidden"
+              } ${
                 tabletInspectorOpen
-                  ? "fixed right-4 top-[56px] z-40 h-[calc(100vh-72px)] w-[320px] flex md:flex lg:w-auto"
+                  ? "fixed right-4 top-[56px] z-40 h-[calc(100vh-72px)] w-[340px] flex md:flex lg:w-auto"
                   : mobileInspectorOpen
-                    ? "fixed inset-x-3 bottom-3 top-20 z-40 flex md:hidden lg:static lg:flex"
-                    : "hidden lg:flex"
+                    ? "fixed inset-x-3 bottom-3 top-20 z-40 flex md:hidden lg:static"
+                    : "hidden"
               }`}
             >
-              {selectedEdge && edgeDetail ? (
-                <div id="inspector-edge-view" className="flex flex-col gap-4">
-                  <div className="flex items-center justify-between border-b border-[#E5E3EE] pb-2">
-                    <h2 className="text-[16px] leading-[24px] font-semibold text-[#14131F]">
-                      Relationship
-                    </h2>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedEdgeId(null)}
-                      className="text-[12px] leading-[16px] font-medium text-[#2A2FC9] hover:underline"
-                    >
-                      Back to module
-                    </button>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-rt-mono text-[12px] leading-[16px] font-medium text-[#14131F]">
-                      {edgeDetail.from.name} → {edgeDetail.to.name}
-                    </span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                        edgeDetail.confidence === "verified"
-                          ? "dash-badge-ready"
-                          : "dash-badge-amber"
-                      }`}
-                    >
-                      {edgeDetail.confidence === "verified" ? "Verified" : "Inferred"}
-                    </span>
-                    <span className="text-[13px] leading-[18px] text-[#5D5C70]">
-                      {edgeDetail.type} · {edgeDetail.count}{" "}
-                      {edgeDetail.count === 1 ? "reference" : "references"}
-                    </span>
-                  </div>
-
-                  {edgeDetail.evidence.map((ev) => (
-                    <div key={`${ev.path}:${ev.startLine}`} className="flex flex-col gap-1">
-                      <p className="font-rt-mono text-[12px] leading-[16px] font-medium text-[#5D5C70]">
-                        {ev.path}
-                        {ev.startLine ? ` · line ${ev.startLine}` : ""}
-                      </p>
-                      {ev.snippet.length ? (
-                        <div className="overflow-x-auto rounded-[12px] border border-[#E5E3EE] bg-[#FAF9FD] font-rt-mono text-[12px] leading-[1.625]">
-                          {ev.snippet.map((line) => (
-                            <div
-                              key={line.n}
-                              className={`grid grid-cols-[24px_1fr] gap-2 px-2 py-0.5 ${
-                                line.active ? "code-line-active" : ""
-                              }`}
-                            >
-                              <span className="select-none text-right text-[#5D5C70]">{line.n}</span>
-                              <span className="whitespace-pre text-[#14131F]">
-                                {renderSnippetTokens(line.text)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
-                      <Link
-                        href={`/dashboard/search?repo=${encodeURIComponent(graph.repo)}&file=${encodeURIComponent(ev.path)}${ev.startLine ? `&line=${ev.startLine}` : ""}`}
-                        className="mt-2 inline-flex w-full items-center justify-center gap-1 rounded-[12px] bg-[#2A2FC9] px-2 py-1.5 text-[12px] leading-[16px] font-medium text-white hover:bg-[#2226CA]"
-                      >
-                        <Code2 aria-hidden="true" className="h-3.5 w-3.5" />
-                        <span>Open evidence in source</span>
-                      </Link>
-                    </div>
-                  ))}
-                </div>
-              ) : moduleDetail ? (
-                <div id="inspector-module-view" className="flex flex-col gap-4">
-                  <div className="flex flex-col gap-1 border-b border-[#E5E3EE] pb-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <h2 className="font-rt-mono text-[16px] leading-[24px] font-semibold tracking-[-0.1px] text-[#14131F]">
-                        {moduleDetail.name}
-                      </h2>
-                      <span className="dash-badge-indigo shrink-0 rounded-full px-2 py-0.5 text-[12px] leading-[16px] font-medium">
-                        {moduleDetail.layer}
-                      </span>
-                    </div>
-                    <p className="text-[13px] leading-[18px] text-[#5D5C70]">
-                      {moduleDetail.summary}
-                    </p>
-                  </div>
-
-                  {/* Used by */}
-                  <div className="flex flex-col gap-1 border-b border-[#E5E3EE] pb-2">
-                    <h3 className="text-[12px] leading-[16px] font-semibold uppercase tracking-[0.1em] text-[#5D5C70]">
-                      Used by
-                    </h3>
-                    {moduleDetail.usedBy.length ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {moduleDetail.usedBy.map((item) => (
-                          <button
-                            key={item.id}
-                            type="button"
-                            onClick={() => handleSelectNode(item.id)}
-                            className="rounded-[6px] bg-[#EFECF9] px-2 py-0.5 font-rt-mono text-[12px] leading-[16px] font-medium text-[#14131F] hover:bg-[#E5E3EE]"
-                          >
-                            {item.name}
-                          </button>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-[#5D5C70]">No upstream dependents in view.</p>
-                    )}
-                  </div>
-
-                  {/* Depends on */}
-                  <div className="flex flex-col gap-1 border-b border-[#E5E3EE] pb-2">
-                    <h3 className="text-[12px] leading-[16px] font-semibold uppercase tracking-[0.1em] text-[#5D5C70]">
-                      Depends on
-                    </h3>
-                    {moduleDetail.dependsOn.length ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {moduleDetail.dependsOn.map((dep, idx) => (
-                          <button
-                            key={dep.id}
-                            type="button"
-                            onClick={() => handleSelectNode(dep.id)}
-                            className={`inline-flex items-center gap-1 rounded-[6px] px-2 py-0.5 font-rt-mono text-[12px] leading-[16px] font-medium ${
-                              idx === 0
-                                ? "dash-badge-indigo"
-                                : "bg-[#EFECF9] text-[#14131F] hover:bg-[#E5E3EE]"
-                            }`}
-                          >
-                            <span>{dep.name}</span>
-                            {dep.confidence === "inferred" ? (
-                              <span className="rounded bg-white/80 px-1 text-[10px] font-normal text-[#5D5C70]">
-                                inferred
-                              </span>
-                            ) : null}
-                          </button>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-[#5D5C70]">No downstream dependencies.</p>
-                    )}
-                  </div>
-
-                  {/* Why this connects */}
-                  <div id="why-connects-card" className="mt-1 flex flex-col gap-1">
-                    <h3 className="text-[12px] leading-[16px] font-semibold uppercase tracking-[0.1em] text-[#5D5C70]">
-                      Why this connects
-                    </h3>
-                    {moduleDetail.evidence.path ? (
-                      <>
-                        <p className="font-rt-mono text-[12px] leading-[16px] font-medium text-[#5D5C70]">
-                          {moduleDetail.evidence.path}
-                          {moduleDetail.evidence.line ? ` · line ${moduleDetail.evidence.line}` : ""}
-                        </p>
-                        {moduleDetail.evidence.snippet.length ? (
-                          <div className="overflow-x-auto rounded-[12px] border border-[#E5E3EE] bg-[#FAF9FD] font-rt-mono text-[12px] leading-[1.625]">
-                            {moduleDetail.evidence.snippet.map((line) => (
-                              <div
-                                key={line.n}
-                                className={`grid grid-cols-[24px_1fr] gap-2 px-2 py-0.5 ${
-                                  line.active ? "code-line-active" : ""
-                                }`}
-                              >
-                                <span className="select-none text-right text-[#5D5C70]">
-                                  {line.n}
-                                </span>
-                                <span className="whitespace-pre text-[#14131F]">
-                                  {renderSnippetTokens(line.text)}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        ) : null}
-                      </>
-                    ) : (
-                      <p className="rounded-[12px] border border-[#E5E3EE] bg-[#FAF9FD] px-3 py-2 text-xs text-[#5D5C70]">
-                        {moduleDetail.evidence.unavailableReason ??
-                          "Evidence location unavailable. Re-index to see source evidence."}
-                      </p>
-                    )}
-                  </div>
-
-                  {/* Actions */}
-                  <div className="flex flex-col gap-1.5 pt-1">
-                    <Link
-                      href={openSourceHref}
-                      className="inline-flex w-full items-center justify-center gap-1 rounded-[12px] bg-[#2A2FC9] px-2 py-1.5 text-[12px] leading-[16px] font-medium text-white hover:bg-[#2226CA]"
-                    >
-                      <Code2 aria-hidden="true" className="h-3.5 w-3.5" />
-                      <span>Open source</span>
-                    </Link>
-
-                    <div className="relative grid grid-cols-2 gap-1.5">
-                      {aiEnabled && !repositoryExcluded ? <Link
-                        href={askHref}
-                        className="inline-flex items-center justify-center gap-1 rounded-[12px] border border-[#E5E3EE] bg-white px-2 py-1.5 text-[12px] leading-[16px] font-medium text-[#14131F] hover:bg-[#F7F7FA]"
-                      >
-                        <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />
-                        <span>Ask about this</span>
-                      </Link> : <button type="button" disabled title={!aiEnabled ? "AI Investigations are turned off for this workspace" : "This repository is excluded from AI Investigations"} className="inline-flex cursor-not-allowed items-center justify-center gap-1 rounded-[12px] border border-[#E5E3EE] bg-white px-2 py-1.5 text-[12px] leading-[16px] font-medium text-[#14131F] opacity-50"><Sparkles aria-hidden="true" className="h-3.5 w-3.5" /><span>{repositoryExcluded ? "Repository excluded" : "AI paused"}</span></button>}
-                      <button
-                        type="button"
-                        onClick={() => setTraceOpen((c) => !c)}
-                        className="inline-flex items-center justify-center gap-1 rounded-[12px] border border-[#E5E3EE] bg-white px-2 py-1.5 text-[12px] leading-[16px] font-medium text-[#14131F] hover:bg-[#F7F7FA]"
-                      >
-                        <Route aria-hidden="true" className="h-3.5 w-3.5" />
-                        <span>Trace path</span>
-                      </button>
-
-                      {traceOpen ? (
-                        <div className="absolute bottom-full right-0 z-40 mb-2 w-64 rounded-[12px] border border-[#E5E3EE] bg-white p-2 shadow-xl">
-                          <div className="flex items-center justify-between px-1 pb-1">
-                            <span className="text-xs font-semibold text-[#14131F]">
-                              Trace path to...
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setTraceOpen(false)}
-                              className="text-[#5D5C70] hover:text-[#14131F]"
-                            >
-                              <X aria-hidden="true" className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                          <input
-                            value={traceQuery}
-                            onChange={(e) => setTraceQuery(e.target.value)}
-                            placeholder="Filter target module..."
-                            className="w-full rounded-md border border-[#E5E3EE] bg-[#F7F7FA] px-2 py-1 font-rt-mono text-xs outline-none focus:border-[#2A2FC9]"
-                          />
-                          <ul className="mt-1.5 max-h-40 overflow-y-auto">
-                            {graph.nodes
-                              .filter(
-                                (n) =>
-                                  n.id !== selectedNodeId &&
-                                  n.name.toLowerCase().includes(traceQuery.trim().toLowerCase()),
-                              )
-                              .map((target) => (
-                                <li key={target.id}>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      const path = findShortestPath(
-                                        selectedNodeId,
-                                        target.id,
-                                        graph.edges,
-                                      );
-                                      setActivePath(path);
-                                      setTraceNoPath(!path);
-                                      setTraceOpen(false);
-                                    }}
-                                    className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left font-rt-mono text-xs text-[#14131F] hover:bg-[#EEF0FF]"
-                                  >
-                                    <span className="truncate">{target.name}</span>
-                                    <ArrowRight aria-hidden="true" className="h-3 w-3 text-[#5D5C70]" />
-                                  </button>
-                                </li>
-                              ))}
-                          </ul>
-                        </div>
-                      ) : null}
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <p className="text-xs text-[#5D5C70]">Select a module or edge to inspect.</p>
-              )}
+              <ArchitectureInspector
+                depth={depth}
+                repo={graph.repo}
+                workspaceId={workspaceId}
+                selectedNode={selectedNode}
+                selectedEdge={selectedEdge}
+                moduleDetail={moduleDetail}
+                edgeDetail={edgeDetail}
+                allNodes={graph.nodes}
+                allEdges={graph.edges}
+                aiEnabled={aiEnabled}
+                repositoryExcluded={repositoryExcluded}
+                traceOpen={traceOpen}
+                traceQuery={traceQuery}
+                onTraceQueryChange={setTraceQuery}
+                onToggleTrace={() => setTraceOpen((c) => !c)}
+                onCloseTrace={() => setTraceOpen(false)}
+                onRunTrace={(targetId) => {
+                  const path = findShortestPath(selectedNodeId, targetId, graph.edges);
+                  setActivePath(path);
+                  setTraceNoPath(!path);
+                  setTraceOpen(false);
+                }}
+                onSelectNode={handleSelectNode}
+                onClearEdge={() => setSelectedEdgeId(null)}
+                onCloseInspector={() => {
+                  setDesktopInspectorOpen(false);
+                  setTabletInspectorOpen(false);
+                  setMobileInspectorOpen(false);
+                }}
+                activePath={activePath}
+                onClearPath={() => setActivePath(null)}
+              />
             </aside>
           </div>
         </main>
