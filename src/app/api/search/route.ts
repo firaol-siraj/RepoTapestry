@@ -19,7 +19,7 @@ export async function GET(request: Request): Promise<NextResponse> {
       repo: params.getAll("repo"),
       lang: params.getAll("lang"),
       path: params.get("path") ?? "",
-      branch: params.get("branch") ?? "",
+      branch: params.getAll("branch"),
       caseSensitive: params.get("caseSensitive") === "true" || params.get("case") === "1",
       regex: params.get("regex") === "true" || params.get("regex") === "1",
       cursor: params.get("cursor") ?? undefined,

@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { RE2JS } from "re2js";
 import { ServiceError } from "../src/lib/services/errors";
 import { clearRepositoryAccessCache } from "../src/lib/services/repository-access-service";
 import {
@@ -61,17 +62,20 @@ describe("code-search-service", () => {
     assert.equal(trimmed.ranges.length, 1);
   });
 
-  it("rejects invalid regexes and nested quantifiers", () => {
+  it("rejects invalid or unsupported RE2 regexes and safely compiles nested quantifiers", () => {
     assert.throws(
-      () => compileSafeRegex("(a+)+", false),
+      () => compileSafeRegex("(?=foo)bar", false),
       (err: unknown) => err instanceof ServiceError && err.statusCode === 400,
     );
     assert.throws(
       () => compileSafeRegex("[unclosed", false),
       (err: unknown) => err instanceof ServiceError && err.statusCode === 400,
     );
+    const nested = compileSafeRegex("(a+)+!", false);
+    assert.ok(nested instanceof RE2JS);
+    assert.equal(nested.test("a".repeat(2000)), false);
     const valid = compileSafeRegex("verifyStripe\\w+", false);
-    assert.ok(valid instanceof RegExp);
+    assert.ok(valid instanceof RE2JS);
   });
 
   it("enforces per-user GitHub authorization on search, preview, and facets", async () => {

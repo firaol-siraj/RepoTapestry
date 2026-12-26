@@ -41,7 +41,7 @@ interface CodeSearchPageProps {
     repo?: string | string[];
     lang?: string | string[];
     path?: string;
-    branch?: string;
+    branch?: string | string[];
     case?: string;
     regex?: string;
     file?: string;
@@ -124,7 +124,7 @@ async function AuthenticatedCodeSearchContent({ searchParams }: CodeSearchPagePr
       initialRepos={toArray(params.repo)}
       initialLangs={toArray(params.lang)}
       initialPath={params.path ?? ""}
-      initialBranch={params.branch ?? ""}
+      initialBranches={toArray(params.branch)}
       initialCaseSensitive={params.case === "1" || params.case === "true"}
       initialRegex={params.regex === "1" || params.regex === "true"}
       initialFile={params.file ?? ""}
