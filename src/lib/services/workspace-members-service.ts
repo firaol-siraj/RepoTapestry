@@ -381,6 +381,9 @@ export async function createWorkspaceInvitation(
     await recordInvitationAction(tx, { id: actionId, workspaceId, invitationId: id, emailHash: emailHash(email) }, now);
     await tx.workspaceAuditLog.create({ data: { id: randomUUID(), workspaceId, actorUserId, action: "INVITATION_CREATED", affectedCount: 1 } });
     return { invitation: created, workspaceName: workspace.name, actorRole: currentActor.role };
+  }, {
+    maxWait: 10_000,
+    timeout: 15_000,
   });
   const delivery = await deliverInvitation(invitation, token, workspaceName, actionId, db);
   // The action row id is the durable idempotency key; it is not the invitation token.

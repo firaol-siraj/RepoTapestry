@@ -14,6 +14,7 @@ export async function GET(request: Request): Promise<NextResponse> {
     const references = await getSymbolReferencesForUser(userId, {
       repo: params.get("repo") ?? "",
       symbol: params.get("symbol") ?? "",
+      filePath: params.get("filePath") ?? undefined,
       ref: params.get("ref") ?? undefined,
     });
 
