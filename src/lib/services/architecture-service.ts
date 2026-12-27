@@ -1,6 +1,7 @@
 import "server-only";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
+import type { Prisma } from "@/generated/prisma/client";
 import {
   buildModuleArchitectureGraph,
   type ComputedModuleGraph,
@@ -33,8 +34,67 @@ export const architectureQuerySchema = z.object({
     .array(z.enum(["UI", "API", "Service", "Data", "Unassigned"]))
     .default(["UI", "API", "Service", "Data", "Unassigned"]),
   focus: z.string().trim().optional(),
+  q: z.string().trim().max(160).optional(),
+  cursor: z.string().min(1).max(1024).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(DEFAULT_SYMBOLS_LIMIT),
 });
+
+const SYMBOL_LAYERS = ["UI", "API", "Service", "Data", "Unassigned"] as const;
+const symbolPosition = z.string().min(1).max(128).optional();
+const symbolCursorSchema = z.object({
+  revisionId: z.string().min(1),
+  positions: z.object({
+    UI: symbolPosition, API: symbolPosition, Service: symbolPosition,
+    Data: symbolPosition, Unassigned: symbolPosition,
+  }),
+  nextLayer: z.number().int().min(0).max(SYMBOL_LAYERS.length - 1),
+  offset: z.number().int().min(0),
+});
+
+function readSymbolCursor(cursor: string | undefined, revisionId: string): z.infer<typeof symbolCursorSchema> {
+  if (!cursor) return { revisionId, positions: {}, nextLayer: 0, offset: 0 };
+  try {
+    const parsed = symbolCursorSchema.parse(JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")));
+    if (parsed.revisionId !== revisionId) {
+      throw new ServiceError("CONFLICT", 409, "The indexed revision changed. Restart symbol search.");
+    }
+    return parsed;
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    throw new ServiceError("BAD_REQUEST", 400, "Invalid symbol cursor.");
+  }
+}
+
+function moduleContainsPath(modulePath: string, filePath: string): boolean {
+  return modulePath === "." || filePath.startsWith(`${modulePath}/`);
+}
+
+function modulePathFilter(path: string): Prisma.GraphNodeWhereInput {
+  return path === "." ? {} : { filePath: { startsWith: `${path}/` } };
+}
+
+// Match the same most-specific module in the database and in the response.
+function symbolLayerFilter(
+  modules: readonly ArchitectureGraphNode[],
+  layers: readonly ArchitectureLayer[],
+): Prisma.GraphNodeWhereInput {
+  if (new Set(layers).size === 5) return {};
+  const alternatives: Prisma.GraphNodeWhereInput[] = [];
+  for (const mod of modules) {
+    if (!layers.includes(mod.layer)) continue;
+    const children = modules.filter((other) =>
+      other.path !== mod.path && (mod.path === "." || other.path.startsWith(`${mod.path}/`)),
+    );
+    alternatives.push({
+      ...modulePathFilter(mod.path),
+      ...(children.length ? { NOT: { OR: children.map((child) => modulePathFilter(child.path)) } } : {}),
+    });
+  }
+  if (layers.includes("Unassigned") && !modules.some((mod) => mod.path === ".")) {
+    alternatives.push(modules.length ? { NOT: { OR: modules.map((mod) => modulePathFilter(mod.path)) } } : {});
+  }
+  return alternatives.length ? { OR: alternatives } : { id: { in: [] } };
+}
 
 export const pathQuerySchema = z.object({
   from: z.string().trim().min(1),
@@ -255,12 +315,20 @@ export async function getArchitectureGraphForUser(
   const repo = await loadAuthorizedRepository(actorUserId, repositoryId, deps);
   const revision = await resolveRevision(repositoryId, query.ref, repo.currentRevisionId, db);
 
-  const computed = await resolveModuleGraph(repositoryId, revision?.id ?? null, db);
-  const layerSet = new Set<ArchitectureLayer>(query.layers);
-
   if (query.depth === "symbols") {
-    const focusModule =
-      computed.nodes.find((n) => n.id === query.focus || n.name === query.focus || n.path === query.focus) ?? computed.nodes[0] ?? null;
+    if (!revision) {
+      throw new ServiceError("NOT_FOUND", 404, "Indexed revision not found.");
+    }
+    if (revision.id !== repo.currentRevisionId ||
+      (repo.contentCommitSha && repo.contentCommitSha !== revision.commitSha)) {
+      throw new ServiceError("CONFLICT", 409, "Symbols are available only for the current indexed revision.");
+    }
+
+    const computed = await resolveModuleGraph(repositoryId, revision.id, db);
+    const cursor = readSymbolCursor(query.cursor, revision.id);
+    const focusModule = query.focus
+      ? computed.nodes.find((n) => n.id === query.focus || n.name === query.focus || n.path === query.focus)
+      : undefined;
     const neighborIds = new Set<string>();
     if (focusModule) {
       neighborIds.add(focusModule.id);
@@ -269,39 +337,60 @@ export async function getArchitectureGraphForUser(
         if (edge.to === focusModule.id) neighborIds.add(edge.from);
       }
     }
-
-    const scopeModuleNodes = computed.nodes.filter((n) => neighborIds.has(n.id));
-    const scopePrefixes = scopeModuleNodes.map((m) => (m.path === "." ? "" : `${m.path}/`));
-    const moduleLayerByPath = new Map(scopeModuleNodes.map((m) => [m.path, m]));
-
-    const allSymbols = await db.graphNode.findMany({
-      where: {
-        repositoryId,
-        kind: { notIn: ["FILE", "MODULE"] },
-        ...(scopePrefixes.length
-          ? {
-              OR: scopePrefixes.map((prefix) =>
-                prefix ? { filePath: { startsWith: prefix } } : {},
-              ),
-            }
-          : {}),
-      },
-      select: {
-        id: true,
-        name: true,
-        filePath: true,
-        kind: true,
-      },
-      take: 250,
-    });
-
-    const totalSymbols = allSymbols.length;
-    const cappedSymbols = allSymbols.slice(0, query.limit);
-    const symbolNodes: ArchitectureGraphNode[] = cappedSymbols.map((sym) => {
-      const parentMod = scopeModuleNodes.find(
-        (m) => m.path === "." || sym.filePath.startsWith(`${m.path}/`),
-      );
-      const layer = parentMod?.layer ?? "Unassigned";
+    const scopeModules = computed.nodes.filter((n) => neighborIds.has(n.id));
+    const sortedModules = [...computed.nodes].sort((a, b) => b.path.length - a.path.length);
+    const filters: Prisma.GraphNodeWhereInput[] = [
+      { repositoryId, kind: { notIn: ["FILE", "MODULE"] } },
+      symbolLayerFilter(computed.nodes, query.layers),
+    ];
+    if (query.q) {
+      filters.push({ name: { contains: query.q, mode: "insensitive" } });
+    } else if (scopeModules.length) {
+      filters.push({ OR: scopeModules.map((mod) => modulePathFilter(mod.path)) });
+    }
+    const baseWhere: Prisma.GraphNodeWhereInput = { AND: filters };
+    const layers = SYMBOL_LAYERS.filter((layer) => query.layers.includes(layer));
+    const [totalSymbols, batches] = await Promise.all([
+      db.graphNode.count({ where: baseWhere }),
+      Promise.all(layers.map(async (layer) => {
+        const afterId = cursor.positions[layer];
+        const rows = await db.graphNode.findMany({
+          where: { AND: [
+            baseWhere,
+            symbolLayerFilter(computed.nodes, [layer]),
+            ...(afterId ? [{ id: { gt: afterId } }] : []),
+          ] },
+          select: { id: true, name: true, filePath: true, kind: true, startLine: true },
+          orderBy: { id: "asc" },
+          take: query.limit + 1,
+        });
+        return { layer, rows, consumed: 0 };
+      })),
+    ]);
+    // Rotate through the layers so insertion order cannot fill a page with
+    // symbols from a single layer while other layers have matches.
+    const positions = { ...cursor.positions };
+    let nextLayer = cursor.nextLayer;
+    const page: (typeof batches)[number]["rows"][number][] = [];
+    while (page.length < query.limit) {
+      let found = false;
+      for (let step = 0; step < SYMBOL_LAYERS.length; step++) {
+        const index = (nextLayer + step) % SYMBOL_LAYERS.length;
+        const batch = batches.find((entry) => entry.layer === SYMBOL_LAYERS[index]);
+        const row = batch?.rows[batch.consumed];
+        if (!batch || !row) continue;
+        page.push(row);
+        batch.consumed++;
+        positions[batch.layer] = row.id;
+        nextLayer = (index + 1) % SYMBOL_LAYERS.length;
+        found = true;
+        break;
+      }
+      if (!found) break;
+    }
+    const hasMore = batches.some((batch) => batch.consumed < batch.rows.length);
+    const symbolNodes: ArchitectureGraphNode[] = page.map((sym) => {
+      const layer = sortedModules.find((mod) => moduleContainsPath(mod.path, sym.filePath))?.layer ?? "Unassigned";
       return {
         id: sym.id,
         name: sym.name,
@@ -310,22 +399,36 @@ export async function getArchitectureGraphForUser(
         fileCount: 1,
         path: sym.filePath,
         kind: sym.kind,
-        truncated: totalSymbols > cappedSymbols.length,
+        startLine: sym.startLine,
+        truncated: totalSymbols > page.length,
       };
     });
 
-    const symbolIdSet = new Set(symbolNodes.map((s) => s.id));
-    const symbolEdgesRaw = await db.graphEdge.findMany({
-      where: {
-        repositoryId,
-        sourceNodeId: { in: [...symbolIdSet] },
-        targetNodeId: { in: [...symbolIdSet] },
-        type: { not: "CONTAINS" },
-      },
-      select: { id: true, sourceNodeId: true, targetNodeId: true, type: true },
-      take: 200,
-    });
-
+    const ids = symbolNodes.map((node) => node.id);
+    const edgeWhere: Prisma.GraphEdgeWhereInput = {
+      repositoryId,
+      sourceNodeId: { in: ids },
+      targetNodeId: { in: ids },
+      type: { not: "CONTAINS" },
+    };
+    // Count relationships across the full matching graph, including those
+    // omitted by node pagination. Only return edges whose endpoints are on this page.
+    const [edgeCount, symbolEdgesRaw] = await Promise.all([
+      totalSymbols ? db.graphEdge.count({
+        where: {
+          repositoryId,
+          type: { not: "CONTAINS" },
+          sourceNode: { is: baseWhere },
+          targetNode: { is: baseWhere },
+        },
+      }) : Promise.resolve(0),
+      ids.length ? db.graphEdge.findMany({
+        where: edgeWhere,
+        select: { id: true, sourceNodeId: true, targetNodeId: true, type: true },
+        orderBy: { id: "asc" },
+        take: 200,
+      }) : Promise.resolve([]),
+    ]);
     const symbolEdges: ArchitectureGraphEdge[] = symbolEdgesRaw.map((e) => ({
       id: e.id,
       from: e.sourceNodeId,
@@ -334,16 +437,26 @@ export async function getArchitectureGraphForUser(
       confidence: "verified",
       count: 1,
     }));
+    const edgesTruncated = edgeCount > symbolEdges.length;
 
-    void moduleLayerByPath;
+    // Graph nodes are stored for the current revision only. Reject a page if
+    // indexing replaced that revision while the graph was being read.
+    const current = await db.repository.findUnique({
+      where: { id: repositoryId },
+      select: { currentRevisionId: true, contentCommitSha: true },
+    });
+    if (!current || current.currentRevisionId !== revision.id ||
+      (current.contentCommitSha && current.contentCommitSha !== revision.commitSha)) {
+      throw new ServiceError("CONFLICT", 409, "The indexed revision changed. Restart symbol search.");
+    }
 
     return {
       repositoryId: repo.id,
       workspaceId: repo.workspaceId,
       repo: repo.fullName,
-      ref: revision?.branch ?? repo.defaultBranch,
-      commit: revision?.commitSha ?? null,
-      indexedAt: revision?.indexedAt?.toISOString() ?? repo.lastIndexedAt?.toISOString() ?? null,
+      ref: revision.branch ?? repo.defaultBranch,
+      commit: revision.commitSha,
+      indexedAt: revision.indexedAt?.toISOString() ?? repo.lastIndexedAt?.toISOString() ?? null,
       indexingStatus: repo.indexingStatus,
       contentIndexed: Boolean(repo.contentIndexedAt),
       stale: null,
@@ -351,11 +464,22 @@ export async function getArchitectureGraphForUser(
       layers: ["UI", "API", "Service", "Data"],
       nodes: symbolNodes,
       edges: symbolEdges,
-      totals: { nodes: totalSymbols, edges: symbolEdges.length },
-      truncated: totalSymbols > cappedSymbols.length,
+      totals: { nodes: totalSymbols, edges: edgeCount },
+      truncated: totalSymbols > symbolNodes.length || edgesTruncated,
+      symbolPagination: {
+        offset: cursor.offset,
+        nextCursor: hasMore && page.length
+          ? Buffer.from(JSON.stringify({
+            revisionId: revision.id, positions, nextLayer, offset: cursor.offset + page.length,
+          })).toString("base64url")
+          : null,
+        edgesTruncated,
+      },
     };
   }
 
+  const computed = await resolveModuleGraph(repositoryId, revision?.id ?? null, db);
+  const layerSet = new Set<ArchitectureLayer>(query.layers);
   const filteredNodes = computed.nodes.filter((n) => layerSet.has(n.layer));
   const nodeIds = new Set(filteredNodes.map((n) => n.id));
   const filteredEdges = computed.edges.filter(
