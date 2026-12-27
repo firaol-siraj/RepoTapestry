@@ -10,6 +10,7 @@ export interface ArchitectureGraphNode {
   readonly fileCount: number;
   readonly path: string;
   readonly kind?: string;
+  readonly startLine?: number | null;
   readonly inferred?: boolean;
   readonly truncated?: boolean;
 }
@@ -42,6 +43,11 @@ export interface ArchitectureGraphResponse {
     readonly edges: number;
   };
   readonly truncated: boolean;
+  readonly symbolPagination?: {
+    readonly offset: number;
+    readonly nextCursor: string | null;
+    readonly edgesTruncated: boolean;
+  };
 }
 
 export interface ArchitectureSnippetLine {

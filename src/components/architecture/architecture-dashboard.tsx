@@ -219,7 +219,13 @@ export function ArchitectureDashboard({
     : (initialRevisions ?? []);
 
   const [depth, setDepth] = useState<ArchitectureDepth>(graph.depth);
-  const [symbolsLimit, setSymbolsLimit] = useState(40);
+  const [symbolRef, setSymbolRef] = useState(graph.commit ?? graph.ref);
+  const [symbolCursor, setSymbolCursor] = useState<string | undefined>();
+  const [symbolPages, setSymbolPages] = useState<(string | undefined)[]>([]);
+  const [loadedSymbolKey, setLoadedSymbolKey] = useState<string | null>(null);
+  const [graphError, setGraphError] = useState<string | null>(null);
+  const graphRequestRef = useRef<AbortController | null>(null);
+  const [focusModuleId, setFocusModuleId] = useState<string | undefined>(initialSelectedNodeId);
   const [enabledLayers, setEnabledLayers] = useState<ArchitectureLayer[]>([...ALL_LAYERS]);
   const [selectedOnly, setSelectedOnly] = useState(initialOnly);
   const [moduleQuery, setModuleQuery] = useState(initialModuleQuery);
@@ -296,6 +302,10 @@ export function ArchitectureDashboard({
   const nodeRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [edgeGeometries, setEdgeGeometries] = useState<EdgeGeometry[]>([]);
 
+  const symbolKey = JSON.stringify([graph.repositoryId, symbolRef,
+    moduleQuery.trim(), symbolCategory, focusModuleId ?? null, symbolCursor ?? null]);
+  const symbolReady = useFixture || loadedSymbolKey === symbolKey;
+
   const visibleNodes = useMemo(() => {
     const enabledSet = new Set(enabledLayers);
     const neighborIds = new Set<string>();
@@ -307,6 +317,7 @@ export function ArchitectureDashboard({
       }
     }
 
+    if (depth === "symbols" && (!symbolReady || graphError || (!useFixture && graph.depth !== "symbols"))) return [];
     return graph.nodes.filter((node) => {
       if (depth !== "symbols" && !enabledSet.has(node.layer)) return false;
       if (depth === "symbols" && (!inSymbolCategory(node, symbolCategory) ||
@@ -315,7 +326,7 @@ export function ArchitectureDashboard({
       if (selectedOnly && selectedNodeId && !neighborIds.has(node.id)) return false;
       return true;
     });
-  }, [depth, enabledLayers, graph.edges, graph.nodes, moduleQuery, selectedNodeId, selectedOnly, symbolCategory]);
+  }, [depth, enabledLayers, graph.depth, graph.edges, graph.nodes, graphError, moduleQuery, selectedNodeId, selectedOnly, symbolCategory, symbolReady, useFixture]);
 
   const connectedNodeRoles = useMemo(() => {
     const roles = new Map<string, "dependsOn" | "usedBy" | "both">();
@@ -571,35 +582,73 @@ export function ArchitectureDashboard({
   }, [depth, graph.ref, graph.repositoryId, selectedEdgeId, useFixture]);
 
   const reloadGraph = useCallback(
-    async (nextDepth: ArchitectureDepth, nextRef: string, nextLimit: number) => {
+    async (
+      nextDepth: ArchitectureDepth, nextRef: string,
+      options: { query?: string; category?: SymbolCategory; cursor?: string; key?: string; controller?: AbortController } = {},
+    ) => {
       if (useFixture) return;
+      graphRequestRef.current?.abort();
+      const controller = options.controller ?? new AbortController();
+      graphRequestRef.current = controller;
       setIsGraphLoading(true);
+      setGraphError(null);
       setSelectedEdgeId(null);
       setActivePath(null);
       setTraceNoPath(false);
       try {
-        const sp = new URLSearchParams({
-          ref: nextRef,
-          depth: nextDepth,
-          limit: String(nextLimit),
-        });
-        if (selectedNodeId) sp.set("focus", selectedNodeId);
+        const sp = new URLSearchParams({ ref: nextRef, depth: nextDepth, limit: "40" });
+        if (focusModuleId) sp.set("focus", focusModuleId);
+        if (nextDepth === "symbols") {
+          if (options.query) sp.set("q", options.query);
+          if (options.category && options.category !== "all") sp.append("layers", options.category);
+          if (options.cursor) sp.set("cursor", options.cursor);
+        }
         const res = await fetch(
-          `/api/repositories/${encodeURIComponent(graph.repositoryId)}/architecture?${sp.toString()}`,
+          `/api/repositories/${encodeURIComponent(graph.repositoryId)}/architecture?${sp}`,
+          { signal: controller.signal },
         );
-        if (res.ok) {
-          const next = (await res.json()) as ArchitectureGraphResponse;
-          setGraph(next);
-          if (!next.nodes.some((n) => n.id === selectedNodeId)) {
-            setSelectedNodeId(next.nodes[0]?.id ?? "");
-          }
+        const payload = await res.json();
+        if (controller.signal.aborted || graphRequestRef.current !== controller) return;
+        if (!res.ok) {
+          setGraphError(payload?.error?.message ?? "Unable to load the architecture graph.");
+          if (options.key) setLoadedSymbolKey(options.key);
+          return;
+        }
+        const next = payload as ArchitectureGraphResponse;
+        setGraph(next);
+        setSymbolRef(next.commit ?? next.ref);
+        if (nextDepth === "modules") setLoadedSymbolKey(null);
+        if (options.key) setLoadedSymbolKey(options.key);
+        setSelectedNodeId((current) => next.nodes.some((n) => n.id === current)
+          ? current : (next.nodes[0]?.id ?? ""));
+      } catch {
+        if (!controller.signal.aborted && graphRequestRef.current === controller) {
+          setGraphError("Network error while loading the architecture graph. Try again.");
+          if (options.key) setLoadedSymbolKey(options.key);
         }
       } finally {
-        setIsGraphLoading(false);
+        if (graphRequestRef.current === controller) setIsGraphLoading(false);
       }
     },
-    [graph.repositoryId, selectedNodeId, useFixture],
+    [focusModuleId, graph.repositoryId, useFixture],
   );
+
+  useEffect(() => {
+    if (depth !== "symbols" || useFixture) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void reloadGraph("symbols", symbolRef, {
+        query: moduleQuery.trim(), category: symbolCategory, cursor: symbolCursor,
+        key: symbolKey, controller,
+      });
+    }, 200);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [depth, moduleQuery, reloadGraph, symbolCategory, symbolCursor, symbolKey, symbolRef, useFixture]);
+
+  useEffect(() => () => graphRequestRef.current?.abort(), []);
 
   function toggleLayer(layer: ArchitectureLayer) {
     setEnabledLayers((curr) => {
@@ -612,6 +661,7 @@ export function ArchitectureDashboard({
   }
 
   function handleSelectNode(nodeId: string) {
+    if (depth === "modules") setFocusModuleId(nodeId);
     setSelectedNodeId(nodeId);
     setSelectedEdgeId(null);
     setDesktopInspectorOpen(true);
@@ -744,7 +794,10 @@ export function ArchitectureDashboard({
                             onClick={() => {
                               setRevMenuOpen(false);
                               if (!useFixture) {
-                                void reloadGraph(depth, targetRef, symbolsLimit);
+                                setSymbolCursor(undefined);
+                                setSymbolPages([]);
+                                if (depth === "symbols") setSymbolRef(rev.commitSha);
+                                else void reloadGraph(depth, rev.commitSha);
                               }
                             }}
                             className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left font-rt-mono text-xs transition-colors ${
@@ -796,7 +849,9 @@ export function ArchitectureDashboard({
                       title={tab.title}
                       onClick={() => {
                         setDepth(tab.id);
-                        void reloadGraph(tab.id, graph.ref, symbolsLimit);
+                        setSymbolCursor(undefined);
+                        setSymbolPages([]);
+                        if (tab.id === "modules") void reloadGraph("modules", symbolRef);
                       }}
                       className={`rounded-[6px] px-2.5 py-0.5 text-[12px] leading-[16px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A2FC9] ${
                         active
@@ -814,13 +869,24 @@ export function ArchitectureDashboard({
             {/* Group 2: Layer & focus filters */}
             <div className="flex flex-wrap items-center gap-1">
               {depth === "symbols" ? (
-                <select aria-label="Symbol category" value={symbolCategory}
-                  onChange={(event) => setSymbolCategory(event.target.value as SymbolCategory)}
+                <><select aria-label="Symbol category" value={symbolCategory}
+                  onChange={(event) => {
+                    setSymbolCategory(event.target.value as SymbolCategory);
+                    setSymbolCursor(undefined);
+                    setSymbolPages([]);
+                  }}
                   className="rounded-[6px] border border-[#E5E3EE] bg-white px-2 py-1 text-[12px] text-[#14131F]">
                   {SYMBOL_CATEGORIES.map((category) => (
                     <option key={category} value={category}>{symbolCategoryLabel(category)}</option>
                   ))}
                 </select>
+                {focusModuleId ? <button type="button"
+                  className="rounded-[6px] border border-[#E5E3EE] bg-white px-2 py-1 text-[12px] text-[#2A2FC9]"
+                  onClick={() => {
+                    setFocusModuleId(undefined);
+                    setSymbolCursor(undefined);
+                    setSymbolPages([]);
+                  }}>Show all repository symbols</button> : null}</>
               ) : ALL_LAYERS.map((layerId) => {
                 const meta = LAYER_META[layerId];
                 const on = enabledLayers.includes(layerId);
@@ -876,7 +942,12 @@ export function ArchitectureDashboard({
                 />
                 <input
                   value={moduleQuery}
-                  onChange={(e) => setModuleQuery(e.target.value)}
+                  maxLength={depth === "symbols" ? 160 : undefined}
+                  onChange={(e) => {
+                    setModuleQuery(e.target.value);
+                    setSymbolCursor(undefined);
+                    setSymbolPages([]);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && matchingNodeIds && matchingNodeIds.size > 0) {
                       const first = [...matchingNodeIds][0]!;
@@ -884,6 +955,8 @@ export function ArchitectureDashboard({
                     }
                     if (e.key === "Escape") {
                       setModuleQuery("");
+                      setSymbolCursor(undefined);
+                      setSymbolPages([]);
                     }
                   }}
                   placeholder={depth === "symbols" ? "Search symbols" : "Search modules"}
@@ -993,22 +1066,26 @@ export function ArchitectureDashboard({
             </div>
           ) : null}
 
-          {graph.depth === "symbols" && graph.truncated ? (
+          {graphError && (depth !== "symbols" || symbolReady) ? <p role="alert" className="text-sm text-[#991B1B]">{graphError}</p> : null}
+          {depth === "symbols" && !symbolReady ? <p role="status" className="text-xs">Searching symbols…</p> : null}
+          {depth === "symbols" && symbolReady && graph.depth === "symbols" && !graphError ? (
             <div className="dash-badge-indigo flex shrink-0 items-center justify-between rounded-[12px] px-3 py-1 text-xs">
               <span>
-                Showing {graph.nodes.length} of {graph.totals.nodes} symbols
+                {graph.nodes.length
+                  ? `Showing ${(graph.symbolPagination?.offset ?? 0) + 1}–${(graph.symbolPagination?.offset ?? 0) + graph.nodes.length} of ${graph.totals.nodes} symbols`
+                  : "Showing 0 symbols"}
+                {graph.symbolPagination?.edgesTruncated ? " · Relationships truncated" : ""}
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  const nextLimit = Math.min(200, symbolsLimit + 40);
-                  setSymbolsLimit(nextLimit);
-                  void reloadGraph("symbols", graph.ref, nextLimit);
-                }}
-                className="font-medium underline"
-              >
-                Expand
-              </button>
+              <div className="flex gap-3">
+                {symbolPages.length ? <button type="button" className="underline" onClick={() => {
+                  setSymbolCursor(symbolPages[symbolPages.length - 1]);
+                  setSymbolPages((pages) => pages.slice(0, -1));
+                }}>Previous</button> : null}
+                {graph.symbolPagination?.nextCursor ? <button type="button" className="underline" onClick={() => {
+                  setSymbolPages((pages) => [...pages, symbolCursor]);
+                  setSymbolCursor(graph.symbolPagination?.nextCursor ?? undefined);
+                }}>Next</button> : null}
+              </div>
             </div>
           ) : null}
 
@@ -1073,7 +1150,7 @@ export function ArchitectureDashboard({
           >
             {/* 4.1 Left column: Strata architecture graph */}
             <section className="flex min-w-0 flex-col" aria-label="Architecture graph">
-              {depth === "symbols" && !useFixture && moduleQuery.trim() ? (
+              {depth === "symbols" && !useFixture && graph.depth === "symbols" && symbolReady && !graphError && moduleQuery.trim() ? (
                 <SymbolSearchResults
                   query={moduleQuery}
                   repo={graph.repo}
@@ -1151,7 +1228,7 @@ export function ArchitectureDashboard({
                   onShowOnboarding={showOnboarding}
                 />
 
-                {visibleNodes.length === 0 ? (
+                {depth === "symbols" && (!symbolReady || graphError) ? null : visibleNodes.length === 0 ? (
                   <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
                     <p className="text-[14px] font-semibold text-[#14131F]">
                       {depth === "symbols" && symbolCategory !== "all"
@@ -1170,6 +1247,8 @@ export function ArchitectureDashboard({
                           setEnabledLayers([...ALL_LAYERS]);
                           setSelectedOnly(false);
                           setModuleQuery("");
+                      setSymbolCursor(undefined);
+                      setSymbolPages([]);
                         }}
                         className="rounded-[8px] border border-[#E5E3EE] bg-white px-3 py-1.5 text-xs font-medium text-[#14131F] hover:bg-[#F4F3FA]"
                       >
@@ -1180,7 +1259,7 @@ export function ArchitectureDashboard({
                           type="button"
                           onClick={() => {
                             setDepth("modules");
-                            void reloadGraph("modules", graph.ref, symbolsLimit);
+                            void reloadGraph("modules", symbolRef);
                           }}
                           className="rounded-[8px] bg-[#2A2FC9] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#2226CA]"
                         >
@@ -1205,8 +1284,8 @@ export function ArchitectureDashboard({
                           const bandEnabled = depth === "symbols" || enabledLayers.includes(band.id);
                           const bandNodes = visibleNodes.filter((n) => band.id === "Unassigned"
                             ? n.layer === "Unassigned" : n.layer === band.id);
-                          if (depth === "symbols" && (moduleQuery.trim() || symbolCategory !== "all") && !bandNodes.length) return null;
-                          if (band.id === "Unassigned" && !bandNodes.length) return null;
+                          if (!bandNodes.length && (depth !== "symbols" || symbolCategory !== "all") &&
+                            (depth === "symbols" || band.id === "Unassigned")) return null;
                           return (
                             <div
                               key={band.id}
@@ -1233,6 +1312,9 @@ export function ArchitectureDashboard({
                                 band.id === "API" ? "gap-10" : "gap-6"
                               }`}
                             >
+                              {!bandNodes.length && depth === "symbols" ? (
+                                <span className="text-xs text-[#5D5C70]">No symbols on this page</span>
+                              ) : null}
                               {bandNodes.map((node) => {
                                 const isSelected = node.id === selectedNodeId;
                                 const relationRole = connectedNodeRoles.get(node.id);
@@ -1477,13 +1559,14 @@ export function ArchitectureDashboard({
                 {[...BANDS, { id: "Unassigned" as const, label: "Unclassified", bandClass: "strata-band-b" }].map((band) => {
                   const bandNodes = visibleNodes.filter((n) => band.id === "Unassigned"
                     ? n.layer === "Unassigned" : n.layer === band.id);
-                  if (!bandNodes.length) return null;
+                  if (!bandNodes.length && (depth !== "symbols" || symbolCategory !== "all")) return null;
                   return (
                     <div key={band.id}>
                       <div className="bg-[#F5F2FF] px-4 py-1 text-[12px] leading-[16px] font-semibold uppercase tracking-[0.1em] text-[#5D5C70]">
                         {band.label}
                       </div>
                       <div className="divide-y divide-[#E5E3EE]">
+                        {!bandNodes.length ? <p className="px-4 py-2 text-xs text-[#5D5C70]">No symbols on this page</p> : null}
                         {bandNodes.map((node) => (
                           <button
                             key={node.id}

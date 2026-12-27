@@ -20,6 +20,8 @@ export async function GET(
       depth: sp.get("depth") ?? "modules",
       ...(layers.length ? { layers } : {}),
       focus: sp.get("focus") ?? undefined,
+      q: sp.get("q") ?? undefined,
+      cursor: sp.get("cursor") ?? undefined,
       limit: sp.get("limit") ?? undefined,
     });
 
