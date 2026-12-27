@@ -31,6 +31,8 @@ import {
 import { buildHighlightedCodeSegments } from "@/lib/search/syntax";
 import { validateSafeRegexPattern } from "@/lib/search/safe-regex";
 import { RequestRaceGuard } from "@/lib/search/request-guard";
+import { parseCodeSearchResponse } from "@/lib/search/response";
+import { createPreviewHighlighter } from "@/lib/search/preview-highlights";
 import {
   formatPreviewErrorMessage,
   resolveSearchResultSelection,
@@ -59,7 +61,7 @@ const SCOPE_TABS: ReadonlyArray<{ id: SearchScope; label: string; description: s
   { id: "files", label: "Files", description: "Search file paths only" },
 ];
 
-const SEARCH_TIPS: ReadonlyArray<{ syntax: string; description: string; query: string }> = [
+const FIXTURE_SEARCH_TIPS: ReadonlyArray<{ syntax: string; description: string; query: string }> = [
   {
     syntax: "verifyStripeSignature",
     description: "Plain text search across indexed files & symbols",
@@ -81,6 +83,12 @@ const SEARCH_TIPS: ReadonlyArray<{ syntax: string; description: string; query: s
     query: "branch:release/v2 reconciliation",
   },
 ];
+
+export interface SearchRepoHint {
+  readonly sampleSymbol?: string;
+  readonly samplePath?: string;
+  readonly sampleLang?: string;
+}
 
 function renderHighlightedSnippet(
   text: string,
@@ -278,8 +286,10 @@ export function CodeSearchDashboard({
   initialCaseSensitive = false,
   initialRegex = false,
   initialFile = "",
+  initialFileRepo = "",
   initialLine = 1,
   initialFacets,
+  repoHints = {},
   useFixture = false,
   aiEnabled = true,
   aiExcludedRepositories = [],
@@ -299,8 +309,10 @@ export function CodeSearchDashboard({
   initialCaseSensitive?: boolean;
   initialRegex?: boolean;
   initialFile?: string;
+  initialFileRepo?: string;
   initialLine?: number;
   initialFacets?: SearchFacetsResponse;
+  repoHints?: Record<string, SearchRepoHint>;
   useFixture?: boolean;
   aiEnabled?: boolean;
   aiExcludedRepositories?: readonly string[];
@@ -309,7 +321,7 @@ export function CodeSearchDashboard({
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
 
-  const [query, setQuery] = useState(useFixture ? STITCH_FIXTURE_SEARCH.query : initialQuery);
+  const [query, setQueryValue] = useState(useFixture ? STITCH_FIXTURE_SEARCH.query : initialQuery);
   const [scope, setScope] = useState<SearchScope>(initialScope);
   const [caseSensitive, setCaseSensitive] = useState(initialCaseSensitive);
   const [regexMode, setRegexMode] = useState(initialRegex);
@@ -328,10 +340,10 @@ export function CodeSearchDashboard({
       ? STITCH_FIXTURE_FACETS
       : (initialFacets ?? { repositories: [], languages: [], branches: [] }),
   );
-  const [searchData, setSearchData] = useState<CodeSearchResponse>(
+  const [storedSearchData, setSearchData] = useState<CodeSearchResponse>(
     useFixture ? STITCH_FIXTURE_SEARCH : EMPTY_SEARCH_RESPONSE,
   );
-  const [previewData, setPreviewData] = useState<FilePreviewResponse | null>(
+  const [storedPreviewData, setPreviewData] = useState<FilePreviewResponse | null>(
     useFixture ? STITCH_FIXTURE_PREVIEW : null,
   );
   const [referencesData, setReferencesData] = useState<SymbolReferencesResponse | null>(
@@ -341,6 +353,8 @@ export function CodeSearchDashboard({
   const [isSearching, setIsSearching] = useState(false);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [settledSearchKey, setSettledSearchKey] = useState<string | null>(null);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [githubRevoked, setGithubRevoked] = useState(false);
 
@@ -348,8 +362,8 @@ export function CodeSearchDashboard({
     if (useFixture) {
       return `${STITCH_FIXTURE_SEARCH.groups[0]!.repo}:${STITCH_FIXTURE_SEARCH.groups[0]!.path}`;
     }
-    if (initialFile && initialRepos[0]) {
-      return `${initialRepos[0]}:${initialFile}`;
+    if (initialFile && initialFileRepo) {
+      return `${initialFileRepo}:${initialFile}`;
     }
     return "";
   });
@@ -369,16 +383,56 @@ export function CodeSearchDashboard({
   const previewContainerRef = useRef<HTMLDivElement>(null);
   const preserveInitialSelectionRef = useRef(Boolean(initialFile));
   const initialFileKeyRef = useRef<string | null>(
-    initialFile && initialRepos[0] ? `${initialRepos[0]}:${initialFile}` : null,
+    initialFile && initialFileRepo ? `${initialFileRepo}:${initialFile}` : null,
   );
   const initialLineRef = useRef<number>(initialLine);
+  const initialQueryRef = useRef(initialQuery);
   const [searchGuard] = useState(() => new RequestRaceGuard());
   const [previewGuard] = useState(() => new RequestRaceGuard());
 
+  const setQuery = useCallback((value: string) => {
+    preserveInitialSelectionRef.current = false;
+    setSelectedFileKey("");
+    setSelectedLine(1);
+    setQueryValue(value);
+  }, []);
+
+  useEffect(() => {
+    if (useFixture) return;
+    function restoreFromHistory() {
+      const params = new URLSearchParams(window.location.search);
+      if (window.location.pathname !== "/dashboard/search") return;
+      const nextScope = params.get("scope");
+      const repos = params.getAll("repo");
+      const file = params.get("file") ?? "";
+      const repo = params.get("fileRepo") ?? repos[0] ?? "";
+      const line = Math.max(1, Number.parseInt(params.get("line") ?? "1", 10) || 1);
+      setQueryValue(params.get("q") ?? "");
+      setScope(nextScope === "code" || nextScope === "symbols" || nextScope === "files" ? nextScope : "all");
+      setSelectedRepos(repos);
+      setSelectedLangs(params.getAll("lang"));
+      setSelectedBranches(params.getAll("branch"));
+      setPathFilter(params.get("path") ?? "");
+      setCaseSensitive(params.get("case") === "1" || params.get("case") === "true");
+      setRegexMode(params.get("regex") === "1" || params.get("regex") === "true");
+      initialFileKeyRef.current = file && repo ? `${repo}:${file}` : null;
+      initialLineRef.current = line;
+      initialQueryRef.current = params.get("q") ?? "";
+      preserveInitialSelectionRef.current = Boolean(initialFileKeyRef.current);
+      setSelectedFileKey(initialFileKeyRef.current ?? "");
+      setSelectedLine(line);
+      setHistoryRevision((revision) => revision + 1);
+    }
+    window.addEventListener("popstate", restoreFromHistory);
+    return () => window.removeEventListener("popstate", restoreFromHistory);
+  }, [useFixture]);
+
   useEffect(() => {
     return () => {
-      searchGuard.dispose();
-      previewGuard.dispose();
+      // Effects can be replayed with the same state in React Strict Mode.
+      // Invalidate requests without permanently disposing the guards.
+      searchGuard.abortCurrent();
+      previewGuard.abortCurrent();
     };
   }, [previewGuard, searchGuard]);
 
@@ -399,6 +453,10 @@ export function CodeSearchDashboard({
     if (!regexMode || !query.trim()) return null;
     return validateSafeRegexPattern(query);
   }, [regexMode, query]);
+  const highlightPreview = useMemo(
+    () => createPreviewHighlighter(query, caseSensitive, regexMode),
+    [query, caseSensitive, regexMode],
+  );
 
   const hasActiveQuery =
     query.trim().length > 0 ||
@@ -407,9 +465,22 @@ export function CodeSearchDashboard({
     selectedBranches.length > 0 ||
     pathFilter.trim().length > 0;
 
+  const searchKey = JSON.stringify([
+    workspaceId, query, scope, selectedRepos, selectedLangs, selectedBranches,
+    pathFilter, caseSensitive, regexMode, historyRevision,
+  ]);
+  const searchData = useFixture || settledSearchKey === searchKey
+    ? storedSearchData
+    : EMPTY_SEARCH_RESPONSE;
+  const searchPending = !useFixture && hasActiveQuery && !regexError &&
+    (isSearching || settledSearchKey !== searchKey);
+  const currentSearchError = settledSearchKey === searchKey ? searchError : null;
+  const previewData = useFixture || settledSearchKey === searchKey ? storedPreviewData : null;
+
   const loadPreview = useCallback(
-    async (group: SearchResultGroup, line: number) => {
+    async (group: SearchResultGroup | { repo: string; path: string; commit: null }, line: number) => {
       if (useFixture) {
+        if (!("matches" in group)) return;
         if (group.path === STITCH_FIXTURE_PREVIEW.path) {
           setPreviewData(STITCH_FIXTURE_PREVIEW);
         } else {
@@ -444,7 +515,7 @@ export function CodeSearchDashboard({
           path: group.path,
           line: String(line),
         });
-        if (group.commit) params.set("ref", group.commit);
+        if (group.commit ?? selectedBranches[0]) params.set("ref", (group.commit ?? selectedBranches[0])!);
         if (query.trim()) params.set("q", query.trim());
         if (caseSensitive) params.set("caseSensitive", "true");
         if (regexMode) params.set("regex", "true");
@@ -513,7 +584,7 @@ export function CodeSearchDashboard({
         }
       }
     },
-    [caseSensitive, previewGuard, query, regexMode, useFixture],
+    [caseSensitive, previewGuard, query, regexMode, selectedBranches, useFixture],
   );
 
   const selectResult = useCallback(
@@ -542,8 +613,11 @@ export function CodeSearchDashboard({
     if (caseSensitive) urlParams.set("case", "1");
     if (regexMode) urlParams.set("regex", "1");
     if (selectedFileKey.includes(":")) {
-      const [, filePath] = selectedFileKey.split(":");
+      const separator = selectedFileKey.indexOf(":");
+      const fileRepo = selectedFileKey.slice(0, separator);
+      const filePath = selectedFileKey.slice(separator + 1);
       if (filePath) urlParams.set("file", filePath);
+      if (fileRepo && fileRepo !== selectedRepos[0]) urlParams.set("fileRepo", fileRepo);
       if (selectedLine > 1) urlParams.set("line", String(selectedLine));
     }
     const nextUrl = `/dashboard/search${urlParams.toString() ? `?${urlParams.toString()}` : ""}`;
@@ -608,7 +682,13 @@ export function CodeSearchDashboard({
         if (!searchGuard.isLatest(requestId)) return;
 
         if (!res.ok) {
-          if (res.status === 401) {
+          setSettledSearchKey(searchKey);
+          setSearchData(EMPTY_SEARCH_RESPONSE);
+          previewGuard.abortCurrent();
+          setPreviewData(null);
+          setReferencesData(null);
+          setIsPreviewLoading(false);
+          if (res.status === 401 && /github access revoked/i.test(payload?.error?.message ?? "")) {
             setGithubRevoked(true);
             setSearchError("GitHub access revoked, reconnect");
           } else {
@@ -617,7 +697,7 @@ export function CodeSearchDashboard({
           return;
         }
 
-        const data = payload as CodeSearchResponse & { githubAccessRevoked?: boolean };
+        const data = parseCodeSearchResponse(payload);
         if (data.githubAccessRevoked && data.groups.length === 0) {
           setGithubRevoked(true);
         }
@@ -629,7 +709,8 @@ export function CodeSearchDashboard({
           }));
         } else {
           setSearchData(data);
-          const preserveKey = preserveInitialSelectionRef.current
+          setSettledSearchKey(searchKey);
+          const preserveKey = preserveInitialSelectionRef.current && query === initialQueryRef.current
             ? initialFileKeyRef.current
             : null;
           preserveInitialSelectionRef.current = false;
@@ -638,7 +719,21 @@ export function CodeSearchDashboard({
             preserveKey,
             initialLineRef.current,
           );
-          if (target) {
+          const linkedFileRepo = preserveKey?.slice(0, preserveKey.indexOf(":"));
+          const linkedRepoInWorkspace = facets.repositories.some(
+            (repo) => repo.fullName.toLowerCase() === linkedFileRepo?.toLowerCase(),
+          );
+          const linkedFileMissing = preserveKey && linkedRepoInWorkspace && !data.groups.some(
+            (group) => `${group.repo}:${group.path}`.toLowerCase() === preserveKey.toLowerCase(),
+          );
+          if (linkedFileMissing) {
+            const separator = preserveKey.indexOf(":");
+            setSelectedFileKey(preserveKey);
+            setSelectedLine(initialLineRef.current);
+            void loadPreview({
+              repo: preserveKey.slice(0, separator), path: preserveKey.slice(separator + 1), commit: null,
+            }, initialLineRef.current);
+          } else if (target) {
             setSelectedFileKey(target.key);
             setSelectedLine(target.line);
             void loadPreview(target.group, target.line);
@@ -653,7 +748,11 @@ export function CodeSearchDashboard({
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") return;
         if (searchGuard.isLatest(requestId)) {
-          setSearchError("Network error while searching. Try again.");
+          setSettledSearchKey(searchKey);
+          setSearchData(EMPTY_SEARCH_RESPONSE);
+          setSearchError(error instanceof Error && error.message === "Invalid search response"
+            ? "The search service returned an invalid response. Try again."
+            : "Network error while searching. Try again.");
         }
       } finally {
         if (searchGuard.isLatest(requestId)) {
@@ -663,6 +762,7 @@ export function CodeSearchDashboard({
     },
     [
       caseSensitive,
+      facets.repositories,
       hasActiveQuery,
       loadPreview,
       pathFilter,
@@ -672,6 +772,7 @@ export function CodeSearchDashboard({
       regexMode,
       scope,
       searchGuard,
+      searchKey,
       selectedBranches,
       selectedLangs,
       selectedRepos,
@@ -683,10 +784,20 @@ export function CodeSearchDashboard({
   useEffect(() => {
     if (useFixture) return;
     const timer = window.setTimeout(() => {
+      setSettledSearchKey(null);
+      setSearchError(null);
+      setPreviewData(null);
+      setReferencesData(null);
+      setPreviewError(null);
+      setIsPreviewLoading(false);
       void executeSearch();
     }, 150);
-    return () => window.clearTimeout(timer);
-  }, [executeSearch, useFixture]);
+    return () => {
+      window.clearTimeout(timer);
+      searchGuard.abortCurrent();
+      previewGuard.abortCurrent();
+    };
+  }, [executeSearch, previewGuard, searchGuard, useFixture]);
 
   const flatMatches = useMemo(() => {
     const items: Array<{ groupKey: string; group: SearchResultGroup; match: SearchMatchItem }> = [];
@@ -827,12 +938,13 @@ export function CodeSearchDashboard({
     referencesOpen,
     searchData.groups,
     selectResult,
+    setQuery,
     selectedFileKey,
     selectedLine,
   ]);
 
   function recordAndRunQuery(nextQuery: string) {
-    setQuery(nextQuery);
+    if (nextQuery !== query) setQuery(nextQuery);
     const trimmed = nextQuery.trim();
     if (!trimmed) return;
     const updated = [trimmed, ...recentSearches.filter((item) => item !== trimmed)].slice(0, 20);
@@ -856,7 +968,62 @@ export function CodeSearchDashboard({
     fullName: repo.fullName,
   }));
   const selectedSidebarRepo =
-    sidebarRepos.find((r) => r.fullName === activeGroup?.repo) ?? sidebarRepos[0] ?? null;
+    sidebarRepos.find((r) => r.fullName === activeGroup?.repo) ??
+    (selectedRepos.length === 1
+      ? sidebarRepos.find((r) => r.fullName.toLowerCase() === selectedRepos[0]!.toLowerCase())
+      : undefined) ??
+    sidebarRepos[0] ??
+    null;
+
+  const activeFacetRepo =
+    facets.repositories.find((r) => r.fullName === selectedSidebarRepo?.fullName) ??
+    facets.repositories[0] ??
+    null;
+  const activeHint = activeFacetRepo ? repoHints[activeFacetRepo.id] : undefined;
+  const sampleTerm = activeHint?.sampleSymbol ?? "export";
+  const sampleLang = activeHint?.sampleLang ?? facets.languages[0] ?? "typescript";
+  const samplePath = activeHint?.samplePath ?? "src";
+  const sampleBranch = activeFacetRepo?.defaultBranch ?? facets.branches[0] ?? "main";
+
+  const searchTips = useMemo(() => {
+    if (useFixture) return FIXTURE_SEARCH_TIPS;
+    return [
+      {
+        syntax: sampleTerm,
+        description: activeFacetRepo
+          ? `Plain text search across ${activeFacetRepo.fullName}`
+          : "Plain text search across indexed files & symbols",
+        query: sampleTerm,
+      },
+      {
+        syntax: `lang:${sampleLang} ${sampleTerm}`,
+        description: "Filter results by programming language",
+        query: `lang:${sampleLang} ${sampleTerm}`,
+      },
+      activeFacetRepo
+        ? {
+            syntax: `repo:${activeFacetRepo.fullName} path:${samplePath}`,
+            description: "Scope search to a repository and path prefix",
+            query: `repo:${activeFacetRepo.fullName} path:${samplePath}`,
+          }
+        : {
+            syntax: `path:${samplePath}`,
+            description: "Scope search to a file or directory path prefix",
+            query: `path:${samplePath}`,
+          },
+      {
+        syntax: `branch:${sampleBranch} ${sampleTerm}`,
+        description: "Search within a specific Git branch",
+        query: `branch:${sampleBranch} ${sampleTerm}`,
+      },
+    ];
+  }, [useFixture, sampleTerm, sampleLang, samplePath, sampleBranch, activeFacetRepo]);
+
+  const searchPlaceholder = useFixture
+    ? "Search code, symbols, files... (e.g. lang:typescript verifyStripeSignature)"
+    : activeFacetRepo
+      ? `Search ${activeFacetRepo.fullName}... (e.g. lang:${sampleLang} ${sampleTerm})`
+      : "Search code, symbols, files...";
 
   const searchDialogRepos: DashboardSearchRepository[] = facets.repositories.map((repo) => ({
     id: repo.id,
@@ -967,7 +1134,7 @@ export function CodeSearchDashboard({
                     recordAndRunQuery(query);
                   }
                 }}
-                placeholder="Search code, symbols, files... (e.g. lang:typescript verifyStripeSignature)"
+                placeholder={searchPlaceholder}
                 className="w-full min-w-0 border-0 bg-transparent p-0 font-rt-mono text-[12px] leading-[18px] font-normal text-[#14131F] outline-none placeholder:text-[#5D5C70]/70"
               />
               <div className="flex shrink-0 items-center gap-1">
@@ -1075,7 +1242,7 @@ export function CodeSearchDashboard({
                   /
                 </kbd>
               </div>
-              {isSearching ? (
+              {searchPending ? (
                 <div
                   aria-hidden="true"
                   className="absolute inset-x-3 bottom-0 h-[2px] overflow-hidden rounded-full bg-[#EEF0FF]"
@@ -1249,14 +1416,14 @@ export function CodeSearchDashboard({
           ) : null}
 
           {/* Error / GitHub access revoked state */}
-          {searchError ? (
+          {currentSearchError ? (
             <div
               role="alert"
               className="dash-card flex items-center justify-between gap-3 border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-sm text-[#991B1B]"
             >
               <div className="flex items-center gap-2">
                 <AlertCircle aria-hidden="true" className="h-4 w-4 shrink-0" />
-                <span>{searchError}</span>
+                <span>{currentSearchError}</span>
               </div>
               {githubRevoked ? (
                 <Link
@@ -1316,7 +1483,7 @@ export function CodeSearchDashboard({
                   Search tips
                 </h2>
                 <ul className="space-y-1">
-                  {SEARCH_TIPS.map((tip) => (
+                  {searchTips.map((tip) => (
                     <li key={tip.syntax}>
                       <button
                         type="button"
@@ -1335,7 +1502,11 @@ export function CodeSearchDashboard({
                 </ul>
               </div>
             </section>
-          ) : searchData.groups.length === 0 && !isSearching ? (
+          ) : searchPending && searchData.groups.length === 0 ? (
+            <div role="status" className="dash-card flex items-center justify-center px-6 py-16 text-sm text-[#5D5C70]">
+              Searching…
+            </div>
+          ) : regexError || currentSearchError ? null : searchData.groups.length === 0 ? (
             <div className="dash-card flex flex-col items-center justify-center px-6 py-16 text-center">
               <Search aria-hidden="true" className="h-6 w-6 text-[#5D5C70]" />
               <p className="mt-3 text-sm font-semibold text-[#14131F]">
@@ -1572,7 +1743,7 @@ export function CodeSearchDashboard({
                       {previewData.lines.map((line) => {
                         const isMatched = previewData.matchedLines.includes(line.n);
                         const matchItem = activeGroup?.matches.find((m) => m.line === line.n);
-                        const ranges = matchItem?.ranges ?? [];
+                        const ranges = isMatched ? highlightPreview(line.text) : [];
                         return (
                           <div
                             key={line.n}
