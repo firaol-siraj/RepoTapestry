@@ -59,7 +59,7 @@ const SCOPE_TABS: ReadonlyArray<{ id: SearchScope; label: string; description: s
   { id: "files", label: "Files", description: "Search file paths only" },
 ];
 
-const SEARCH_TIPS: ReadonlyArray<{ syntax: string; description: string; query: string }> = [
+const FIXTURE_SEARCH_TIPS: ReadonlyArray<{ syntax: string; description: string; query: string }> = [
   {
     syntax: "verifyStripeSignature",
     description: "Plain text search across indexed files & symbols",
@@ -81,6 +81,12 @@ const SEARCH_TIPS: ReadonlyArray<{ syntax: string; description: string; query: s
     query: "branch:release/v2 reconciliation",
   },
 ];
+
+export interface SearchRepoHint {
+  readonly sampleSymbol?: string;
+  readonly samplePath?: string;
+  readonly sampleLang?: string;
+}
 
 function renderHighlightedSnippet(
   text: string,
@@ -280,6 +286,7 @@ export function CodeSearchDashboard({
   initialFile = "",
   initialLine = 1,
   initialFacets,
+  repoHints = {},
   useFixture = false,
   aiEnabled = true,
   aiExcludedRepositories = [],
@@ -301,6 +308,7 @@ export function CodeSearchDashboard({
   initialFile?: string;
   initialLine?: number;
   initialFacets?: SearchFacetsResponse;
+  repoHints?: Record<string, SearchRepoHint>;
   useFixture?: boolean;
   aiEnabled?: boolean;
   aiExcludedRepositories?: readonly string[];
@@ -856,7 +864,62 @@ export function CodeSearchDashboard({
     fullName: repo.fullName,
   }));
   const selectedSidebarRepo =
-    sidebarRepos.find((r) => r.fullName === activeGroup?.repo) ?? sidebarRepos[0] ?? null;
+    sidebarRepos.find((r) => r.fullName === activeGroup?.repo) ??
+    (selectedRepos.length === 1
+      ? sidebarRepos.find((r) => r.fullName.toLowerCase() === selectedRepos[0]!.toLowerCase())
+      : undefined) ??
+    sidebarRepos[0] ??
+    null;
+
+  const activeFacetRepo =
+    facets.repositories.find((r) => r.fullName === selectedSidebarRepo?.fullName) ??
+    facets.repositories[0] ??
+    null;
+  const activeHint = activeFacetRepo ? repoHints[activeFacetRepo.id] : undefined;
+  const sampleTerm = activeHint?.sampleSymbol ?? "export";
+  const sampleLang = activeHint?.sampleLang ?? facets.languages[0] ?? "typescript";
+  const samplePath = activeHint?.samplePath ?? "src";
+  const sampleBranch = activeFacetRepo?.defaultBranch ?? facets.branches[0] ?? "main";
+
+  const searchTips = useMemo(() => {
+    if (useFixture) return FIXTURE_SEARCH_TIPS;
+    return [
+      {
+        syntax: sampleTerm,
+        description: activeFacetRepo
+          ? `Plain text search across ${activeFacetRepo.fullName}`
+          : "Plain text search across indexed files & symbols",
+        query: sampleTerm,
+      },
+      {
+        syntax: `lang:${sampleLang} ${sampleTerm}`,
+        description: "Filter results by programming language",
+        query: `lang:${sampleLang} ${sampleTerm}`,
+      },
+      activeFacetRepo
+        ? {
+            syntax: `repo:${activeFacetRepo.fullName} path:${samplePath}`,
+            description: "Scope search to a repository and path prefix",
+            query: `repo:${activeFacetRepo.fullName} path:${samplePath}`,
+          }
+        : {
+            syntax: `path:${samplePath}`,
+            description: "Scope search to a file or directory path prefix",
+            query: `path:${samplePath}`,
+          },
+      {
+        syntax: `branch:${sampleBranch} ${sampleTerm}`,
+        description: "Search within a specific Git branch",
+        query: `branch:${sampleBranch} ${sampleTerm}`,
+      },
+    ];
+  }, [useFixture, sampleTerm, sampleLang, samplePath, sampleBranch, activeFacetRepo]);
+
+  const searchPlaceholder = useFixture
+    ? "Search code, symbols, files... (e.g. lang:typescript verifyStripeSignature)"
+    : activeFacetRepo
+      ? `Search ${activeFacetRepo.fullName}... (e.g. lang:${sampleLang} ${sampleTerm})`
+      : "Search code, symbols, files...";
 
   const searchDialogRepos: DashboardSearchRepository[] = facets.repositories.map((repo) => ({
     id: repo.id,
@@ -967,7 +1030,7 @@ export function CodeSearchDashboard({
                     recordAndRunQuery(query);
                   }
                 }}
-                placeholder="Search code, symbols, files... (e.g. lang:typescript verifyStripeSignature)"
+                placeholder={searchPlaceholder}
                 className="w-full min-w-0 border-0 bg-transparent p-0 font-rt-mono text-[12px] leading-[18px] font-normal text-[#14131F] outline-none placeholder:text-[#5D5C70]/70"
               />
               <div className="flex shrink-0 items-center gap-1">
@@ -1316,7 +1379,7 @@ export function CodeSearchDashboard({
                   Search tips
                 </h2>
                 <ul className="space-y-1">
-                  {SEARCH_TIPS.map((tip) => (
+                  {searchTips.map((tip) => (
                     <li key={tip.syntax}>
                       <button
                         type="button"

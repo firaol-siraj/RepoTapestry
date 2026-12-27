@@ -4,6 +4,7 @@ import localFont from "next/font/local";
 import { CodeSearchDashboard } from "@/components/search/code-search-dashboard";
 import type { DashboardWorkspaceLink } from "@/components/dashboard/dashboard-sidebar";
 import { requireAuth } from "@/lib/auth-session";
+import { prisma } from "@/lib/prisma";
 import { getSearchFacetsForUser } from "@/lib/services/code-search-service";
 import { listRepositoriesForWorkspace } from "@/lib/services/repository-service";
 import type { SearchFacetsResponse, SearchScope } from "@/lib/search/types";
@@ -77,6 +78,12 @@ function CodeSearchSkeleton() {
   );
 }
 
+function toSamplePathPrefix(filePath: string): string {
+  const parts = filePath.split("/").filter(Boolean);
+  if (parts.length <= 1) return filePath;
+  return parts.slice(0, Math.min(2, parts.length - 1)).join("/");
+}
+
 async function AuthenticatedCodeSearchContent({ searchParams }: CodeSearchPageProps) {
   const [session, params] = await Promise.all([
     requireAuth("/sign-in"),
@@ -106,6 +113,46 @@ async function AuthenticatedCodeSearchContent({ searchParams }: CodeSearchPagePr
     // Handled gracefully in client UI
   }
 
+  const repoHints: Record<string, { sampleSymbol?: string; samplePath?: string; sampleLang?: string }> = {};
+  const indexedRepoIds = initialFacets.repositories
+    .filter((repo) => repo.contentIndexed)
+    .map((repo) => repo.id);
+  if (indexedRepoIds.length > 0) {
+    try {
+      const [sampleNodes, sampleFiles] = await Promise.all([
+        prisma.graphNode.findMany({
+          where: {
+            repositoryId: { in: indexedRepoIds },
+            kind: { notIn: ["FILE", "MODULE"] },
+          },
+          select: { repositoryId: true, name: true },
+          distinct: ["repositoryId"],
+          take: indexedRepoIds.length,
+        }),
+        prisma.repositoryFile.findMany({
+          where: { repositoryId: { in: indexedRepoIds } },
+          select: { repositoryId: true, filePath: true, language: true },
+          distinct: ["repositoryId"],
+          take: indexedRepoIds.length,
+        }),
+      ]);
+      for (const file of sampleFiles) {
+        repoHints[file.repositoryId] = {
+          samplePath: toSamplePathPrefix(file.filePath),
+          sampleLang: file.language,
+        };
+      }
+      for (const node of sampleNodes) {
+        repoHints[node.repositoryId] = {
+          ...repoHints[node.repositoryId],
+          sampleSymbol: node.name,
+        };
+      }
+    } catch {
+      // Non-critical UI hints; fall back cleanly if unavailable
+    }
+  }
+
   const fontClassName = `${overpass.variable} ${commissioner.variable} ${redHatMono.variable}`;
 
   return (
@@ -116,7 +163,7 @@ async function AuthenticatedCodeSearchContent({ searchParams }: CodeSearchPagePr
         email: session.user.email,
       }}
       workspaces={workspaceLinks}
-      workspaceName={selectedWorkspace?.slug ?? "acme-eng"}
+      workspaceName={selectedWorkspace?.slug ?? "workspace"}
       workspaceId={selectedWorkspace?.id}
       fontClassName={fontClassName}
       initialQuery={params.q ?? ""}
@@ -130,6 +177,7 @@ async function AuthenticatedCodeSearchContent({ searchParams }: CodeSearchPagePr
       initialFile={params.file ?? ""}
       initialLine={params.line ? Number.parseInt(params.line, 10) || 1 : 1}
       initialFacets={initialFacets}
+      repoHints={repoHints}
       useFixture={false}
       aiEnabled={selectedWorkspace?.aiInvestigationsEnabled ?? true}
       aiExcludedRepositories={repositories.filter((repository) => repository.aiExcluded).map((repository) => repository.fullName)}
