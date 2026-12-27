@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import type { Metadata } from "next";
 import localFont from "next/font/local";
+import { notFound } from "next/navigation";
 import { CodeSearchDashboard } from "@/components/search/code-search-dashboard";
 import type { DashboardWorkspaceLink } from "@/components/dashboard/dashboard-sidebar";
 import { requireAuth } from "@/lib/auth-session";
@@ -46,6 +47,7 @@ interface CodeSearchPageProps {
     case?: string;
     regex?: string;
     file?: string;
+    fileRepo?: string;
     line?: string;
   }>;
 }
@@ -100,6 +102,7 @@ async function AuthenticatedCodeSearchContent({ searchParams }: CodeSearchPagePr
   const selectedWorkspace = requestedWorkspaceId
     ? workspaces.find((workspace) => workspace.id === requestedWorkspaceId) ?? null
     : workspaces[0] ?? null;
+  if (requestedWorkspaceId && !selectedWorkspace) notFound();
   const repositories = selectedWorkspace ? await listRepositoriesForWorkspace(session.user.id, selectedWorkspace.id) : [];
 
   let initialFacets: SearchFacetsResponse = {
@@ -157,7 +160,8 @@ async function AuthenticatedCodeSearchContent({ searchParams }: CodeSearchPagePr
 
   return (
     <CodeSearchDashboard
-      key={selectedWorkspace?.id ?? "none"}
+      key={JSON.stringify([selectedWorkspace?.id, params.q, params.scope, params.repo,
+        params.lang, params.path, params.branch, params.case, params.regex, params.file, params.fileRepo, params.line])}
       user={{
         name: session.user.name?.trim() || session.user.email.split("@")[0] || "Developer",
         email: session.user.email,
@@ -175,6 +179,7 @@ async function AuthenticatedCodeSearchContent({ searchParams }: CodeSearchPagePr
       initialCaseSensitive={params.case === "1" || params.case === "true"}
       initialRegex={params.regex === "1" || params.regex === "true"}
       initialFile={params.file ?? ""}
+      initialFileRepo={params.fileRepo ?? toArray(params.repo)[0] ?? ""}
       initialLine={params.line ? Number.parseInt(params.line, 10) || 1 : 1}
       initialFacets={initialFacets}
       repoHints={repoHints}

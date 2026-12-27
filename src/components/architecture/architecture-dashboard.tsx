@@ -24,6 +24,8 @@ import {
 import { ArchitectureInspector } from "@/components/architecture/architecture-inspector";
 import { ArchitectureLegend } from "@/components/architecture/architecture-legend";
 import { ArchitectureOnboarding } from "@/components/architecture/architecture-onboarding";
+import { SymbolSearchResults } from "@/components/architecture/symbol-search-results";
+import { inSymbolCategory, SYMBOL_CATEGORIES, symbolCategoryLabel, type SymbolCategory } from "@/lib/architecture/symbol-categories";
 import {
   DashboardHeader,
   DashboardSearchDialog,
@@ -221,6 +223,7 @@ export function ArchitectureDashboard({
   const [enabledLayers, setEnabledLayers] = useState<ArchitectureLayer[]>([...ALL_LAYERS]);
   const [selectedOnly, setSelectedOnly] = useState(initialOnly);
   const [moduleQuery, setModuleQuery] = useState(initialModuleQuery);
+  const [symbolCategory, setSymbolCategory] = useState<SymbolCategory>("all");
   const [selectedNodeId, setSelectedNodeId] = useState<string>(
     initialSelectedNodeId ?? (useFixture ? "billing-engine" : (graph.nodes[0]?.id ?? "")),
   );
@@ -305,11 +308,14 @@ export function ArchitectureDashboard({
     }
 
     return graph.nodes.filter((node) => {
-      if (!enabledSet.has(node.layer)) return false;
+      if (depth !== "symbols" && !enabledSet.has(node.layer)) return false;
+      if (depth === "symbols" && (!inSymbolCategory(node, symbolCategory) ||
+        (moduleQuery.trim() && !node.name.toLowerCase().includes(moduleQuery.trim().toLowerCase()) &&
+          !node.path.toLowerCase().includes(moduleQuery.trim().toLowerCase())))) return false;
       if (selectedOnly && selectedNodeId && !neighborIds.has(node.id)) return false;
       return true;
     });
-  }, [enabledLayers, graph.edges, graph.nodes, selectedNodeId, selectedOnly]);
+  }, [depth, enabledLayers, graph.edges, graph.nodes, moduleQuery, selectedNodeId, selectedOnly, symbolCategory]);
 
   const connectedNodeRoles = useMemo(() => {
     const roles = new Map<string, "dependsOn" | "usedBy" | "both">();
@@ -807,7 +813,15 @@ export function ArchitectureDashboard({
 
             {/* Group 2: Layer & focus filters */}
             <div className="flex flex-wrap items-center gap-1">
-              {ALL_LAYERS.map((layerId) => {
+              {depth === "symbols" ? (
+                <select aria-label="Symbol category" value={symbolCategory}
+                  onChange={(event) => setSymbolCategory(event.target.value as SymbolCategory)}
+                  className="rounded-[6px] border border-[#E5E3EE] bg-white px-2 py-1 text-[12px] text-[#14131F]">
+                  {SYMBOL_CATEGORIES.map((category) => (
+                    <option key={category} value={category}>{symbolCategoryLabel(category)}</option>
+                  ))}
+                </select>
+              ) : ALL_LAYERS.map((layerId) => {
                 const meta = LAYER_META[layerId];
                 const on = enabledLayers.includes(layerId);
                 return (
@@ -1059,6 +1073,17 @@ export function ArchitectureDashboard({
           >
             {/* 4.1 Left column: Strata architecture graph */}
             <section className="flex min-w-0 flex-col" aria-label="Architecture graph">
+              {depth === "symbols" && !useFixture && moduleQuery.trim() ? (
+                <SymbolSearchResults
+                  query={moduleQuery}
+                  repo={graph.repo}
+                  refName={graph.ref}
+                  workspaceId={workspaceId}
+                  nodes={graph.depth === "symbols" ? graph.nodes : []}
+                  category={symbolCategory}
+                  onSelectNode={handleSelectNode}
+                />
+              ) : null}
               {/* Desktop / Tablet Strata Viewport (>=768px) */}
               <div
                 id="strata-viewport"
@@ -1129,7 +1154,9 @@ export function ArchitectureDashboard({
                 {visibleNodes.length === 0 ? (
                   <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
                     <p className="text-[14px] font-semibold text-[#14131F]">
-                      No {depth === "symbols" ? "symbols" : "modules"} match the current filters
+                      {depth === "symbols" && symbolCategory !== "all"
+                        ? `No symbols in ${symbolCategoryLabel(symbolCategory)}`
+                        : `No ${depth === "symbols" ? "symbols" : "modules"} match the current filters`}
                     </p>
                     <p className="max-w-sm text-[12px] leading-[18px] text-[#5D5C70]">
                       {depth === "symbols"
@@ -1174,12 +1201,12 @@ export function ArchitectureDashboard({
                       className="relative min-h-[516px] w-full min-w-[700px] pt-11"
                     >
                       <div className="flex min-h-[472px] flex-col">
-                        {BANDS.map((band, bandIdx) => {
-                          const bandEnabled =
-                            band.id === "Data"
-                              ? enabledLayers.includes("Data") || enabledLayers.includes("Unassigned")
-                              : enabledLayers.includes(band.id);
-                          const bandNodes = visibleNodes.filter((n) => n.bandLayer === band.id);
+                        {[...BANDS, { id: "Unassigned" as const, label: "Unclassified", bandClass: "strata-band-b" }].map((band, bandIdx) => {
+                          const bandEnabled = depth === "symbols" || enabledLayers.includes(band.id);
+                          const bandNodes = visibleNodes.filter((n) => band.id === "Unassigned"
+                            ? n.layer === "Unassigned" : n.layer === band.id);
+                          if (depth === "symbols" && (moduleQuery.trim() || symbolCategory !== "all") && !bandNodes.length) return null;
+                          if (band.id === "Unassigned" && !bandNodes.length) return null;
                           return (
                             <div
                               key={band.id}
@@ -1447,8 +1474,9 @@ export function ArchitectureDashboard({
 
               {/* Mobile list (<768px) */}
               <div className="dash-card divide-y divide-[#E5E3EE] overflow-hidden md:hidden">
-                {BANDS.map((band) => {
-                  const bandNodes = visibleNodes.filter((n) => n.bandLayer === band.id);
+                {[...BANDS, { id: "Unassigned" as const, label: "Unclassified", bandClass: "strata-band-b" }].map((band) => {
+                  const bandNodes = visibleNodes.filter((n) => band.id === "Unassigned"
+                    ? n.layer === "Unassigned" : n.layer === band.id);
                   if (!bandNodes.length) return null;
                   return (
                     <div key={band.id}>

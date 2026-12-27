@@ -37,6 +37,15 @@ interface MockNodeRecord {
   startLine: number | null;
 }
 
+type MockNodeOrder = Partial<Record<keyof MockNodeRecord, "asc" | "desc">>;
+interface MockNodeQuery {
+  where?: Record<string, unknown>;
+  select?: Record<string, boolean>;
+  orderBy?: MockNodeOrder | MockNodeOrder[];
+  skip?: number;
+  take?: number;
+}
+
 interface MockEdgeRecord {
   repositoryId: string;
   targetNodeId: string;
@@ -78,12 +87,16 @@ function createInMemorySearchDeps({
   files,
   nodes = [],
   edges = [],
+  nodeQueries,
+  nodePages,
   readableFullNames,
 }: {
   repos: Array<Record<string, unknown>>;
   files: MockFileRecord[];
   nodes?: MockNodeRecord[];
   edges?: MockEdgeRecord[];
+  nodeQueries?: MockNodeQuery[];
+  nodePages?: string[][];
   readableFullNames: string[];
 }) {
   clearRepositoryAccessCache();
@@ -188,13 +201,10 @@ function createInMemorySearchDeps({
       },
     },
     graphNode: {
-      findMany: async (args: {
-        where?: Record<string, unknown>;
-        skip?: number;
-        take?: number;
-      }) => {
+      findMany: async (args: MockNodeQuery) => {
+        nodeQueries?.push(args);
         const where = args.where ?? {};
-        let rows = nodes.filter((n) => {
+        const rows = nodes.filter((n) => {
           const repoFilter = where.repositoryId as { in?: string[] } | string | undefined;
           if (typeof repoFilter === "string" && n.repositoryId !== repoFilter) return false;
           if (repoFilter && typeof repoFilter === "object" && repoFilter.in && !repoFilter.in.includes(n.repositoryId)) {
@@ -222,14 +232,27 @@ function createInMemorySearchDeps({
           return true;
         });
 
-        rows = rows.sort((a, b) =>
-          `${a.repositoryId}:${a.filePath}:${a.startLine ?? 0}`.localeCompare(
-            `${b.repositoryId}:${b.filePath}:${b.startLine ?? 0}`,
-          ),
-        );
+        rows.sort((a, b) => {
+          const orders = Array.isArray(args.orderBy) ? args.orderBy : args.orderBy ? [args.orderBy] : [];
+          for (const order of orders) {
+            for (const [field, direction] of Object.entries(order) as Array<[keyof MockNodeRecord, "asc" | "desc"]>) {
+              const left = a[field];
+              const right = b[field];
+              if (left === right) continue;
+              // PostgreSQL sorts nulls last for ascending order.
+              const comparison = left === null ? 1 : right === null ? -1
+                : typeof left === "number" && typeof right === "number" ? left - right
+                : String(left).localeCompare(String(right));
+              if (comparison) return direction === "asc" ? comparison : -comparison;
+            }
+          }
+          return 0;
+        });
         const start = args.skip ?? 0;
         const end = args.take !== undefined ? start + args.take : rows.length;
-        return rows.slice(start, end);
+        const page = rows.slice(start, end);
+        if (args.select?.id) nodePages?.push(page.map((node) => node.id));
+        return page;
       },
       findFirst: async ({
         where,
@@ -858,6 +881,99 @@ describe("FR-08 code search production hardening", () => {
       assert.equal(compiled.test(longNonMatching), false);
       assert.ok(Date.now() - t0 < 200, `Pattern ${pattern} took too long`);
     }
+  });
+
+  function createSymbolPaginationFixture(nodes: MockNodeRecord[], options: {
+    nodeQueries?: MockNodeQuery[];
+    nodePages?: string[][];
+  } = {}) {
+    const now = new Date();
+    const lineCount = Math.max(1, ...nodes.map((node) => node.startLine ?? 1));
+    return createInMemorySearchDeps({
+      repos: [{
+        id: "repo_1", workspaceId: "ws_1", owner: "acme", name: "core",
+        fullName: "acme/core", defaultBranch: "main", indexingStatus: "READY",
+        contentIndexedAt: now, contentCommitSha: "sha_1",
+        currentRevision: { commitSha: "sha_1", branch: "main", indexedAt: now },
+      }],
+      files: [{
+        id: "file_1", repositoryId: "repo_1", commitSha: "sha_1",
+        filePath: "src/shared.ts", language: "typescript", lineCount,
+        content: Array.from({ length: lineCount }, () => "export function symbol() {}").join("\n"),
+      }],
+      nodes,
+      readableFullNames: ["acme/core"],
+      ...options,
+    });
+  }
+
+  function symbolNode(id: string, name: string, startLine: number | null = 1): MockNodeRecord {
+    return {
+      id, name, startLine, repositoryId: "repo_1", kind: "FUNCTION",
+      filePath: "src/shared.ts", language: "typescript",
+    };
+  }
+
+  it("keeps different IDs with identical names and start lines as distinct candidates", async () => {
+    const nodes = [symbolNode("a", "same"), symbolNode("b", "same")];
+    const deps = createSymbolPaginationFixture(nodes);
+    const limited = await searchCodeForUser("user_1", { q: "same", scope: "symbols" }, {
+      ...deps, fileBatchSize: 1, maxSymbolCandidates: 1,
+    });
+    assert.equal(limited.truncated, true);
+    const exact = await searchCodeForUser("user_1", { q: "same", scope: "symbols" }, {
+      ...deps, fileBatchSize: 1, maxSymbolCandidates: 2,
+    });
+    assert.equal(exact.truncated, false);
+    // Results remain grouped by line even when multiple graph nodes share it.
+    assert.equal(exact.totalMatches, 1);
+  });
+
+  it("keeps different symbols sharing a file and start line as distinct candidates", async () => {
+    const deps = createSymbolPaginationFixture([symbolNode("a", "first"), symbolNode("b", "second")]);
+    const result = await searchCodeForUser("user_1", { q: ".", scope: "symbols", regex: true }, {
+      ...deps, fileBatchSize: 1, maxSymbolCandidates: 1,
+    });
+    assert.equal(result.truncated, true);
+  });
+
+  it("orders tied graph records by ID across database pages regardless of insertion order", async () => {
+    const nodes = ["d", "b", "c", "a"].map((id) => symbolNode(id, "same"));
+    for (const input of [nodes, [...nodes].reverse()]) {
+      const nodeQueries: MockNodeQuery[] = [];
+      const nodePages: string[][] = [];
+      const deps = createSymbolPaginationFixture(input, { nodeQueries, nodePages });
+      const result = await searchCodeForUser("user_1", { q: "same", scope: "symbols" }, {
+        ...deps, fileBatchSize: 2,
+      });
+      assert.equal(result.truncated, false);
+      assert.deepEqual(nodePages, [["a", "b"], ["c", "d"], []]);
+      assert.deepEqual(nodeQueries.map((query) => query.skip), [0, 2, 4]);
+      for (const query of nodeQueries) {
+        assert.equal(query.select?.id, true);
+        assert.deepEqual(query.orderBy, [
+          { repositoryId: "asc" }, { filePath: "asc" }, { startLine: "asc" }, { id: "asc" },
+        ]);
+      }
+    }
+  });
+
+  it("applies the candidate cap after regex filtering across database batches", async () => {
+    const nodes = ["other", "match_a", "other_b", "other_c", "match_b", "other_d", "match_c", "other_e"]
+      .map((name, index) => symbolNode(`n${index}`, name, index + 1));
+    const nodePages: string[][] = [];
+    const deps = createSymbolPaginationFixture(nodes, { nodePages });
+    const exact = await searchCodeForUser("user_1", { q: "^match_[ab]$", scope: "symbols", regex: true }, {
+      ...deps, fileBatchSize: 2, maxSymbolCandidates: 2,
+    });
+    assert.equal(exact.truncated, false);
+    assert.equal(exact.totalMatches, 2);
+    assert.ok(nodePages.length > 2);
+    const over = await searchCodeForUser("user_1", { q: "^match_", scope: "symbols", regex: true }, {
+      ...deps, fileBatchSize: 2, maxSymbolCandidates: 2,
+    });
+    assert.equal(over.truncated, true);
+    assert.equal(over.totalMatches, 2);
   });
 
   it("21. Enforces exact 5,000 symbol candidate cap without false truncation", async () => {

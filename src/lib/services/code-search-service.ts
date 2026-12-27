@@ -461,6 +461,7 @@ export async function searchCodeForUser(
     // Symbols scope: query GraphNode definitions directly for revision-consistent repositories
     const maxSymbolCandidates = deps.maxSymbolCandidates ?? MAX_SYMBOL_CANDIDATES;
     const symbolNodes: Array<{
+      id: string;
       repositoryId: string;
       filePath: string;
       name: string;
@@ -494,13 +495,14 @@ export async function searchCodeForUser(
               : {}),
           },
           select: {
+            id: true,
             repositoryId: true,
             filePath: true,
             name: true,
             startLine: true,
             language: true,
           },
-          orderBy: [{ repositoryId: "asc" }, { filePath: "asc" }, { startLine: "asc" }],
+          orderBy: [{ repositoryId: "asc" }, { filePath: "asc" }, { startLine: "asc" }, { id: "asc" }],
           skip: symSkip,
           take: batchSize,
         });
@@ -509,9 +511,8 @@ export async function searchCodeForUser(
 
         let hitSymLimit = false;
         for (const node of batch) {
-          const symKey = `${node.repositoryId}:${node.filePath}:${node.startLine ?? 0}:${node.name}`;
-          if (seenSymKeys.has(symKey)) continue;
-          seenSymKeys.add(symKey);
+          if (seenSymKeys.has(node.id)) continue;
+          seenSymKeys.add(node.id);
 
           if (parsed.term && compiledRegex && !compiledRegex.test(node.name)) {
             continue;
