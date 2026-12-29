@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { requireApiUserId } from "@/lib/auth-session";
 import { toHttpErrorResponse } from "@/lib/services/errors";
 import {
@@ -6,6 +6,8 @@ import {
   getInvestigationReportForUser,
 } from "@/lib/services/investigation-pipeline-service";
 import { enforceUserRateLimit } from "@/lib/services/rate-limit";
+
+export const maxDuration = 300;
 
 export async function POST(
   request: Request,
@@ -24,7 +26,7 @@ export async function POST(
         workspaceId: typeof body.workspaceId === "string" ? body.workspaceId : parent.workspaceId,
         repo: parent.repositoryId,
       },
-      { parentId: parent.id },
+      { parentId: parent.id, schedule: after },
     );
     return NextResponse.json({ investigation }, { status: 201 });
   } catch (error) {

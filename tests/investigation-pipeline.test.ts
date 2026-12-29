@@ -84,6 +84,7 @@ describe("investigation-pipeline-service", () => {
             description: "The function builds refund entries.",
             citationIndices: [1],
             symbol: "buildRefundEntries",
+            claim: { kind: "source", quote: "export function buildRefundEntries(input: { refundId: string; amount: number }) {" },
           },
           {
             phase: "Write",
@@ -142,7 +143,7 @@ describe("investigation-pipeline-service", () => {
     assert.equal(result.verifiedCitations.length, 1);
     assert.equal(result.verifiedCitations[0]?.index, 1);
     assert.equal(result.resolvedSteps.filter((step) => step.resolved).length, 1);
-    assert.equal(result.markers.filter((m) => m.kind === "inferred").length, 2);
+    assert.equal(result.markers.filter((m) => m.kind === "not_found").length, 1);
     assert.ok(result.droppedClaims.length >= 3);
   });
 
@@ -163,6 +164,7 @@ describe("investigation-pipeline-service", () => {
             description: "`buildRefundEntries` returns the debit entry.",
             citationIndices: [1],
             symbol: "buildRefundEntries",
+            claim: { kind: "source", quote: "return [{ direction: 'DEBIT', amount: input.amount }];" },
           },
         ],
         inferred: [],
@@ -321,15 +323,14 @@ describe("investigation-pipeline-service", () => {
     const result = verifyModelOutput(output, FIXTURE_FILES, ["calls"]);
     assert.equal(result.verifiedCitations.length, 0);
     assert.equal(result.shortAnswer.length, 0);
-    assert.equal(result.resolvedSteps.length, 1);
-    assert.equal(result.resolvedSteps[0]?.resolved, false);
-    assert.equal(result.markers[0]?.kind, "inferred");
+    assert.equal(result.resolvedSteps.length, 0);
+    assert.equal(result.markers[0]?.kind, "not_found");
   });
 
   it("requires a verified graph edge for relationship claims", () => {
     const output = modelInvestigationOutputSchema.parse({
-      shortAnswer: [{ text: "The refund handler calls the ledger writer.", citationIndex: 1 }],
-      steps: [{ phase: "Trace", heading: "Calls the ledger writer", description: "Calls `buildRefundEntries`.", citationIndices: [1] }],
+      shortAnswer: [{ text: "The refund handler calls the ledger writer.", citationIndex: 1, claim: { kind: "relationship" } }],
+      steps: [{ phase: "Trace", heading: "Calls the ledger writer", description: "Calls `buildRefundEntries`.", citationIndices: [1], claim: { kind: "relationship" } }],
       citations: [{ index: 1, filePath: "src/billing/refund.ts", startLine: 2, endLine: 5, symbol: "buildRefundEntries", quote: "return [{ direction: 'DEBIT', amount: input.amount }];", edge: { source: "refund-handler", target: "buildRefundEntries", type: "CALLS" } }],
       suggestedFollowUps: [],
     });

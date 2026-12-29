@@ -1,5 +1,6 @@
 "use client";
 
+import { aiProviderStatusMessage, type AiProviderStatus } from "@/lib/ai/status";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -23,7 +24,7 @@ export function DashboardOverview({
   notifications,
   workspaceId,
   workspaceName,
-  aiConfigured,
+  aiStatus,
   aiEnabled = true,
 }: {
   user: DashboardUser;
@@ -37,9 +38,10 @@ export function DashboardOverview({
   notifications: readonly DashboardNotification[];
   workspaceId?: string;
   workspaceName: string;
-  aiConfigured: boolean;
+  aiStatus: AiProviderStatus;
   aiEnabled?: boolean;
 }) {
+  const aiConfigured = aiStatus === "configured" || aiStatus === "operational";
   const router = useRouter();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -217,7 +219,7 @@ export function DashboardOverview({
                 selectedRepository={selectedRepository}
                 selectedBranch={selectedBranch || selectedRepository.branch}
                 question={question}
-                message={composerMessage ?? (!aiEnabled ? "AI Investigations are turned off for this workspace. Saved reports stay readable; new investigations and follow-ups are paused." : selectedRepository.aiExcluded ? "This repository is excluded from AI Investigations." : !aiConfigured ? "AI provider not configured. Set AI_PROVIDER, AI_MODEL, and AI_API_KEY to run live investigations." : null)}
+                message={composerMessage ?? (!aiEnabled ? "AI Investigations are turned off for this workspace. Saved reports stay readable; new investigations and follow-ups are paused." : selectedRepository.aiExcluded ? "This repository is excluded from AI Investigations." : aiProviderStatusMessage(aiStatus))}
                 isRunning={isInvestigating}
                 aiConfigured={aiConfigured}
                 aiEnabled={aiEnabled}

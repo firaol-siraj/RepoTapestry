@@ -835,6 +835,8 @@ model InvestigationCitation {
   snippet            String
   contentHash        String?
   verificationStatus String   @default("RESOLVED")
+  evidenceType       String   @default("SOURCE")
+  relationship       Json?
   changed            Boolean  @default(false)
   createdAt          DateTime @default(now())
 

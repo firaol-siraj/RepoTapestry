@@ -1,5 +1,7 @@
 "use client";
 
+import { aiProviderStatusMessage, type AiProviderStatus } from "@/lib/ai/status";
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -28,6 +30,14 @@ import {
   DashboardSidebar,
   type DashboardWorkspaceLink,
 } from "@/components/dashboard/dashboard-sidebar";
+import {
+  acceptInvestigationUpdate,
+  buildPendingInvestigationReport,
+  isInvestigationRunning,
+  resolveReportSelection,
+  shouldSyncInvestigationUrl,
+  upsertInvestigationHistory,
+} from "@/lib/investigations/client-state";
 import {
   STITCH_INV_FIXTURE_HISTORY,
   STITCH_INV_FIXTURE_REPORT,
@@ -117,7 +127,7 @@ export function InvestigationsDashboard({
   initialCiteIndex,
   initialStepId,
   initialNewMode = false,
-  aiConfigured = true,
+  aiStatus = "configured",
   aiEnabled = true,
   initialComposerPrompt = "",
   initialRepoFullName,
@@ -134,11 +144,12 @@ export function InvestigationsDashboard({
   initialCiteIndex?: number;
   initialStepId?: string;
   initialNewMode?: boolean;
-  aiConfigured?: boolean;
+  aiStatus?: AiProviderStatus;
   aiEnabled?: boolean;
   initialComposerPrompt?: string;
   initialRepoFullName?: string;
 }) {
+  const aiConfigured = aiStatus === "configured" || aiStatus === "operational";
   const router = useRouter();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -147,9 +158,13 @@ export function InvestigationsDashboard({
   const [report, setReport] = useState<InvestigationReportView | null>(() =>
     useFixture ? STITCH_INV_FIXTURE_REPORT : (initialReport ?? null),
   );
-  const [history] = useState<InvestigationHistoryItem[]>(() =>
-    useFixture ? [...STITCH_INV_FIXTURE_HISTORY] : [...(initialHistory ?? [])],
-  );
+  const [localHistory, setLocalHistory] = useState<InvestigationHistoryItem[]>([]);
+  const history = useMemo(() => {
+    const base = useFixture ? [...STITCH_INV_FIXTURE_HISTORY] : [...(initialHistory ?? [])];
+    if (!localHistory.length) return base;
+    const localIds = new Set(localHistory.map((item) => item.id));
+    return [...localHistory, ...base.filter((item) => !localIds.has(item.id))];
+  }, [initialHistory, localHistory, useFixture]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyQuery, setHistoryQuery] = useState("");
   const [historyRepoFilter, setHistoryRepoFilter] = useState("");
@@ -192,45 +207,58 @@ export function InvestigationsDashboard({
   useEffect(() => {
     const reportId = report?.id;
     if (useFixture || !reportId) return;
-    const isRunning = ["QUEUED", "RETRIEVING", "REASONING", "VERIFYING"].includes(report?.status ?? "");
-    if (!isRunning) return;
+    if (!isInvestigationRunning(report?.status)) return;
 
+    const controller = new AbortController();
     const es = new EventSource(`/api/investigations/${encodeURIComponent(reportId)}/events`);
     let pollTimer: number | null = null;
     let stopped = false;
+
+    const applyIncomingReport = (incoming: InvestigationReportView) => {
+      const accepted = acceptInvestigationUpdate(reportId, incoming);
+      if (!accepted || stopped) return;
+      setReport(accepted);
+      setLocalHistory((prev) => upsertInvestigationHistory(prev, accepted));
+      setHoveredCite((prev) =>
+        prev && accepted.citations.some((c) => c.index === prev.index) ? prev : null,
+      );
+      setActiveCiteIndex((prev) => resolveReportSelection(accepted, prev).activeCiteIndex);
+      setActiveStepId((prev) => resolveReportSelection(accepted, undefined, prev).activeStepId);
+      if (!isInvestigationRunning(accepted.status)) {
+        stopped = true;
+        es.close();
+        if (pollTimer !== null) window.clearInterval(pollTimer);
+      }
+    };
+
     const refreshReport = async () => {
       try {
-        const response = await fetch(`/api/investigations/${encodeURIComponent(reportId)}`, { cache: "no-store" });
+        const response = await fetch(`/api/investigations/${encodeURIComponent(reportId)}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         if (!response.ok) return;
         const payload = await response.json() as { investigation?: InvestigationReportView };
         if (!payload.investigation || stopped) return;
-        setReport(payload.investigation);
-        if (["ANSWERED", "FAILED", "CANCELLED"].includes(payload.investigation.status)) {
-          stopped = true;
-          es.close();
-          if (pollTimer !== null) window.clearInterval(pollTimer);
-        }
+        applyIncomingReport(payload.investigation);
       } catch {
-        // A later SSE reconnect or polling tick will retry.
+        // Ignore aborted fetches and transient network errors; SSE/polling will retry.
       }
     };
     es.onmessage = (evt) => {
+      if (stopped) return;
       try {
         const data = JSON.parse(evt.data) as {
           type?: string;
           report?: InvestigationReportView;
         };
         if (data.report) {
-          setReport(data.report);
-          if (data.report.citations[0]) {
-            setActiveCiteIndex(data.report.citations[0].index);
-          }
-          if (data.report.steps[0]) {
-            setActiveStepId(data.report.steps[0].id);
-          }
+          applyIncomingReport(data.report);
+        } else if (data.type === "progress") {
+          void refreshReport();
         }
-        if (data.type === "progress" && !data.report) void refreshReport();
         if (data.type === "complete" || data.type === "failed" || data.type === "cancelled") {
+          if (!data.report) void refreshReport();
           es.close();
         }
       } catch {
@@ -238,6 +266,7 @@ export function InvestigationsDashboard({
       }
     };
     es.onerror = () => {
+      if (stopped) return;
       if (pollTimer === null) {
         void refreshReport();
         pollTimer = window.setInterval(() => void refreshReport(), 2000);
@@ -249,6 +278,7 @@ export function InvestigationsDashboard({
     };
     return () => {
       stopped = true;
+      controller.abort();
       es.close();
       if (pollTimer !== null) window.clearInterval(pollTimer);
     };
@@ -265,14 +295,19 @@ export function InvestigationsDashboard({
   // Sync URL query params (?cite=&step=) when viewing a report
   useEffect(() => {
     if (useFixture || !report) return;
+    if (!shouldSyncInvestigationUrl(window.location.pathname, report.id)) return;
     const sp = new URLSearchParams();
-    if (activeCiteIndex) sp.set("cite", String(activeCiteIndex));
-    if (activeStepId) sp.set("step", activeStepId);
-    window.history.replaceState(
-      null,
-      "",
-      `/dashboard/investigations/${encodeURIComponent(report.id)}?${sp.toString()}`,
-    );
+    if (activeCiteIndex && report.citations.some((c) => c.index === activeCiteIndex)) {
+      sp.set("cite", String(activeCiteIndex));
+    }
+    if (activeStepId && report.steps.some((s) => s.id === activeStepId)) {
+      sp.set("step", activeStepId);
+    }
+    const query = sp.toString();
+    const targetUrl = query
+      ? `/dashboard/investigations/${encodeURIComponent(report.id)}?${query}`
+      : `/dashboard/investigations/${encodeURIComponent(report.id)}`;
+    window.history.replaceState(null, "", targetUrl);
   }, [activeCiteIndex, activeStepId, report, useFixture]);
 
   const selectCitation = useCallback(
@@ -383,10 +418,26 @@ export function InvestigationsDashboard({
         setSubmitError(payload?.error?.message ?? "Unable to start investigation.");
         return;
       }
+      const nextId = String(payload.investigation.id);
+      const pending = buildPendingInvestigationReport({
+        id: nextId,
+        workspaceId: report?.workspaceId ?? workspaceId ?? "",
+        repo: selectedRepo,
+        branch: report?.branch ?? "main",
+        question: promptText.trim(),
+        scope: scopeChip ?? null,
+        parentId: parentId ?? null,
+      });
+      setReport(pending);
+      setLocalHistory((prev) => upsertInvestigationHistory(prev, pending));
+      setActiveCiteIndex(0);
+      setActiveStepId("");
+      setHoveredCite(null);
+      setHistoryOpen(false);
       setQuestion("");
       setScopeChip(null);
       setNewMode(false);
-      router.push(`/dashboard/investigations/${encodeURIComponent(payload.investigation.id)}`);
+      router.push(`/dashboard/investigations/${encodeURIComponent(nextId)}`);
     } catch {
       setSubmitError("Network error while starting investigation.");
     } finally {
@@ -410,7 +461,23 @@ export function InvestigationsDashboard({
       });
       const payload = await res.json();
       if (res.ok && payload.investigation) {
-        router.push(`/dashboard/investigations/${encodeURIComponent(payload.investigation.id)}`);
+        const nextId = String(payload.investigation.id);
+        const pending = buildPendingInvestigationReport({
+          id: nextId,
+          workspaceId: report.workspaceId,
+          repo: report.repo,
+          branch: report.branch,
+          question: report.question,
+          scope: report.scope,
+          parentId: report.parentId,
+        });
+        setReport(pending);
+        setLocalHistory((prev) => upsertInvestigationHistory(prev, pending));
+        setActiveCiteIndex(0);
+        setActiveStepId("");
+        setHoveredCite(null);
+        setHistoryOpen(false);
+        router.push(`/dashboard/investigations/${encodeURIComponent(nextId)}`);
       }
     } finally {
       setIsSubmitting(false);
@@ -611,6 +678,7 @@ export function InvestigationsDashboard({
                     <Link
                       key={item.id}
                       href={`/dashboard/investigations/${encodeURIComponent(item.id)}`}
+                      prefetch={false}
                       onClick={() => setHistoryOpen(false)}
                       className="rounded-[6px] border border-[#E5E3EE] bg-[#FAF9FD] p-2 transition-colors hover:border-[#2A2FC9]"
                     >
@@ -646,8 +714,10 @@ export function InvestigationsDashboard({
                   <span className="dash-badge-amber rounded-full px-2.5 py-0.5 text-xs font-medium">Repository excluded</span>
                 ) : !aiConfigured ? (
                   <span className="dash-badge-amber rounded-full px-2.5 py-0.5 text-xs font-medium">
-                    AI provider not configured
+                    {aiStatus === "unavailable" ? "Ollama unavailable" : "AI provider not configured"}
                   </span>
+                ) : aiStatus === "operational" ? (
+                  <span className="dash-badge-indigo rounded-full px-2.5 py-0.5 text-xs font-medium">Ollama operational</span>
                 ) : null}
               </div>
               <p className="mt-1 text-[13px] leading-[18px] text-[#5D5C70]">
@@ -683,7 +753,7 @@ export function InvestigationsDashboard({
                       ? "This repository is excluded from AI Investigations."
                     : aiConfigured
                     ? "Ask a question about this repository... (e.g. Where are refund ledger entries written?)"
-                    : "AI provider not configured — set AI_PROVIDER, AI_API_KEY, and AI_MODEL to run live investigations."
+                    : aiProviderStatusMessage(aiStatus) ?? "AI provider unavailable."
                 }
                 className="mt-3 w-full resize-none rounded-[6px] border border-[#E5E3EE] bg-[#FAF9FD] p-3 text-[13px] leading-[18px] text-[#14131F] outline-none focus:border-[#2A2FC9] disabled:opacity-60"
               />
@@ -814,11 +884,12 @@ export function InvestigationsDashboard({
                                 if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
                                 setHoveredCite(null);
                               }}
+                              title={seg.basis === "RELATIONSHIP" ? "Confirmed relationship" : "Direct source observation"}
                               aria-label={`Open citation ${seg.citationIndex}`}
                               className={`mx-1 inline-flex items-center rounded-[4px] border px-1.5 py-0.5 font-rt-mono text-[12px] leading-[16px] font-medium transition-colors ${
                                 activeCiteIndex === seg.citationIndex ? "inv-cite-active" : "border-[#E5E3EE] bg-white text-[#2A2FC9] hover:border-[#2A2FC9]"
                               }`}
-                            >[{seg.citationIndex}]</button> : null}
+                            >[{seg.citationIndex} · {seg.basis === "RELATIONSHIP" ? "Relationship" : "Source"}]</button> : null}
                           </span>
                         )) : <span className="text-[#5D5C70]">No answer text passed citation verification.</span>}
                       </p>
@@ -829,7 +900,7 @@ export function InvestigationsDashboard({
                       <div className="flex flex-col gap-2 border-t border-[#E5E3EE] pt-4">
                         <div className="flex items-center justify-between gap-2">
                           <h2 className="text-[12px] leading-[16px] font-semibold uppercase tracking-[0.1em] text-[#5D5C70]">
-                            Execution path
+                            Evidence steps
                           </h2>
                           <span className="text-[12px] leading-[16px] text-[#5D5C70]">
                             {resolvedStepCount === totalStepCount
@@ -911,6 +982,12 @@ export function InvestigationsDashboard({
                             <p className="text-[13px] leading-[18px] text-[#5D5C70]">
                               {renderInlineCodeCopy(marker.body)}
                             </p>
+                            {marker.citationIndices?.map((index) => (
+                              <button key={index} type="button" onClick={() => selectCitation(index)}
+                                className="self-start font-rt-mono text-xs text-[#2A2FC9] underline">
+                                Source [{index}]
+                              </button>
+                            ))}
                           </div>
                         ))}
                       </div>
@@ -1052,6 +1129,11 @@ export function InvestigationsDashboard({
                       </div>
                     </div>
 
+                    <div className="font-rt-mono text-[11px] text-[#5D5C70]">
+                      {activeCitation.repositoryName ?? report.repo} · {activeCitation.evidenceType === "RELATIONSHIP" ? "Confirmed relationship" : "Source"}
+                      {activeCitation.relationship ? ` · ${activeCitation.relationship.source} ${activeCitation.relationship.type} ${activeCitation.relationship.target}` : ""}
+                    </div>
+
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span
                         title={activeCitation.symbol ?? undefined}
@@ -1080,8 +1162,17 @@ export function InvestigationsDashboard({
                           className="inline-flex items-center gap-1 rounded-[4px] border border-[#E5E3EE] bg-white px-2 py-0.5 text-[12px] leading-[16px] font-medium text-[#14131F] hover:bg-[#F7F7FA]"
                         >
                           <Code2 aria-hidden="true" className="h-3 w-3" />
-                          <span>Open file</span>
+                          <span>Current file</span>
                         </Link>
+                        {activeCitation.commitSha && /^[a-f0-9]{40}$/i.test(activeCitation.commitSha)
+                          && /^[\w.-]+\/[\w.-]+$/.test(report.repo) ? (
+                          <a
+                            href={`https://github.com/${report.repo}/blob/${activeCitation.commitSha}/${activeCitation.filePath.split("/").map(encodeURIComponent).join("/")}#L${activeCitation.startLine}-L${activeCitation.endLine}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center rounded-[4px] border border-[#E5E3EE] bg-white px-2 py-0.5 text-[12px] font-medium text-[#14131F] hover:bg-[#F7F7FA]"
+                          >View at commit</a>
+                        ) : null}
                         <Link
                           href={`/dashboard/architecture?workspace=${encodeURIComponent(report.workspaceId)}&repo=${encodeURIComponent(report.repo)}&q=${encodeURIComponent(activeCitation.symbol ?? activeCitation.filePath)}`}
                           className="inline-flex items-center gap-1 rounded-[4px] border border-[#E5E3EE] bg-white px-2 py-0.5 text-[12px] leading-[16px] font-medium text-[#14131F] hover:bg-[#F7F7FA]"
