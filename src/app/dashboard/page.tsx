@@ -6,7 +6,7 @@ import { DashboardOverview } from "@/components/dashboard/dashboard-overview";
 import type { DashboardWorkspaceLink } from "@/components/dashboard/dashboard-sidebar";
 import type { GitHubOAuthFeedback } from "@/components/integrations/github-connection-section";
 import { requireAuth } from "@/lib/auth-session";
-import { isAiProviderConfigured } from "@/lib/ai/provider";
+import { getAiProviderStatus } from "@/lib/ai/provider";
 import { mapGitHubOAuthError } from "@/lib/integrations/github-errors";
 import { getGitHubConnectionStatus } from "@/lib/services/github-integration-service";
 import { getRepositoryOverviewForUser } from "@/lib/services/repository-overview-service";
@@ -169,7 +169,7 @@ async function AuthenticatedDashboardContent({ searchParams }: DashboardPageProp
       repositories={repositories}
       investigations={investigations}
       notifications={notifications}
-      aiConfigured={isAiProviderConfigured()}
+      aiStatus={await getAiProviderStatus()}
       aiEnabled={selectedWorkspace?.aiInvestigationsEnabled ?? true}
     />
   );

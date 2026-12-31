@@ -13,7 +13,10 @@ export async function GET(
     enforceUserRateLimit(userId, "investigations-get", 90, 60_000);
     const { id } = await context.params;
     const investigation = await getInvestigationReportForUser(userId, id);
-    return NextResponse.json({ investigation });
+    return NextResponse.json(
+      { investigation },
+      { headers: { "Cache-Control": "no-store" } },
+    );
   } catch (error) {
     return toHttpErrorResponse(error);
   }

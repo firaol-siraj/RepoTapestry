@@ -9,8 +9,17 @@ export type InvestigationRunStatus =
 
 export type CitationVerificationStatus = "RESOLVED" | "INFERRED" | "DROPPED";
 
+export interface InvestigationRelationship {
+  readonly source: string;
+  readonly target: string;
+  readonly type: string;
+}
+
 export interface InvestigationCitationView {
   readonly index: number;
+  readonly repositoryName?: string;
+  readonly evidenceType?: "SOURCE" | "RELATIONSHIP";
+  readonly relationship?: InvestigationRelationship | null;
   readonly filePath: string;
   readonly startLine: number;
   readonly endLine: number;
@@ -38,10 +47,12 @@ export interface InvestigationMarkerView {
   readonly title: string;
   readonly body: string;
   readonly searches: readonly string[];
+  readonly citationIndices?: readonly number[];
 }
 
 export interface InvestigationShortAnswerSegment {
   readonly text: string;
+  readonly basis?: "SOURCE" | "RELATIONSHIP";
   readonly citationIndex?: number;
 }
 

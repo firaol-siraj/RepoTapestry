@@ -1,21 +1,30 @@
 "use client";
 
+import { aiProviderStatusMessage, type AiProviderStatus } from "@/lib/ai/status";
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   AlertCircle,
+  ArrowUpRight,
   Blocks,
   CheckCircle2,
   Code2,
   Command,
   Copy,
+  Database,
+  FolderGit2,
+  GitBranch,
   History,
   Menu,
   Plus,
   RefreshCw,
   Send,
+  Settings2,
+  ShieldCheck,
   Sparkles,
+  Terminal,
   X,
 } from "lucide-react";
 import {
@@ -28,6 +37,14 @@ import {
   DashboardSidebar,
   type DashboardWorkspaceLink,
 } from "@/components/dashboard/dashboard-sidebar";
+import {
+  acceptInvestigationUpdate,
+  buildPendingInvestigationReport,
+  isInvestigationRunning,
+  resolveReportSelection,
+  shouldSyncInvestigationUrl,
+  upsertInvestigationHistory,
+} from "@/lib/investigations/client-state";
 import {
   STITCH_INV_FIXTURE_HISTORY,
   STITCH_INV_FIXTURE_REPORT,
@@ -117,7 +134,7 @@ export function InvestigationsDashboard({
   initialCiteIndex,
   initialStepId,
   initialNewMode = false,
-  aiConfigured = true,
+  aiStatus = "configured",
   aiEnabled = true,
   initialComposerPrompt = "",
   initialRepoFullName,
@@ -134,11 +151,12 @@ export function InvestigationsDashboard({
   initialCiteIndex?: number;
   initialStepId?: string;
   initialNewMode?: boolean;
-  aiConfigured?: boolean;
+  aiStatus?: AiProviderStatus;
   aiEnabled?: boolean;
   initialComposerPrompt?: string;
   initialRepoFullName?: string;
 }) {
+  const aiConfigured = aiStatus === "configured" || aiStatus === "operational";
   const router = useRouter();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -147,9 +165,13 @@ export function InvestigationsDashboard({
   const [report, setReport] = useState<InvestigationReportView | null>(() =>
     useFixture ? STITCH_INV_FIXTURE_REPORT : (initialReport ?? null),
   );
-  const [history] = useState<InvestigationHistoryItem[]>(() =>
-    useFixture ? [...STITCH_INV_FIXTURE_HISTORY] : [...(initialHistory ?? [])],
-  );
+  const [localHistory, setLocalHistory] = useState<InvestigationHistoryItem[]>([]);
+  const history = useMemo(() => {
+    const base = useFixture ? [...STITCH_INV_FIXTURE_HISTORY] : [...(initialHistory ?? [])];
+    if (!localHistory.length) return base;
+    const localIds = new Set(localHistory.map((item) => item.id));
+    return [...localHistory, ...base.filter((item) => !localIds.has(item.id))];
+  }, [initialHistory, localHistory, useFixture]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyQuery, setHistoryQuery] = useState("");
   const [historyRepoFilter, setHistoryRepoFilter] = useState("");
@@ -192,45 +214,58 @@ export function InvestigationsDashboard({
   useEffect(() => {
     const reportId = report?.id;
     if (useFixture || !reportId) return;
-    const isRunning = ["QUEUED", "RETRIEVING", "REASONING", "VERIFYING"].includes(report?.status ?? "");
-    if (!isRunning) return;
+    if (!isInvestigationRunning(report?.status)) return;
 
+    const controller = new AbortController();
     const es = new EventSource(`/api/investigations/${encodeURIComponent(reportId)}/events`);
     let pollTimer: number | null = null;
     let stopped = false;
+
+    const applyIncomingReport = (incoming: InvestigationReportView) => {
+      const accepted = acceptInvestigationUpdate(reportId, incoming);
+      if (!accepted || stopped) return;
+      setReport(accepted);
+      setLocalHistory((prev) => upsertInvestigationHistory(prev, accepted));
+      setHoveredCite((prev) =>
+        prev && accepted.citations.some((c) => c.index === prev.index) ? prev : null,
+      );
+      setActiveCiteIndex((prev) => resolveReportSelection(accepted, prev).activeCiteIndex);
+      setActiveStepId((prev) => resolveReportSelection(accepted, undefined, prev).activeStepId);
+      if (!isInvestigationRunning(accepted.status)) {
+        stopped = true;
+        es.close();
+        if (pollTimer !== null) window.clearInterval(pollTimer);
+      }
+    };
+
     const refreshReport = async () => {
       try {
-        const response = await fetch(`/api/investigations/${encodeURIComponent(reportId)}`, { cache: "no-store" });
+        const response = await fetch(`/api/investigations/${encodeURIComponent(reportId)}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         if (!response.ok) return;
         const payload = await response.json() as { investigation?: InvestigationReportView };
         if (!payload.investigation || stopped) return;
-        setReport(payload.investigation);
-        if (["ANSWERED", "FAILED", "CANCELLED"].includes(payload.investigation.status)) {
-          stopped = true;
-          es.close();
-          if (pollTimer !== null) window.clearInterval(pollTimer);
-        }
+        applyIncomingReport(payload.investigation);
       } catch {
-        // A later SSE reconnect or polling tick will retry.
+        // Ignore aborted fetches and transient network errors; SSE/polling will retry.
       }
     };
     es.onmessage = (evt) => {
+      if (stopped) return;
       try {
         const data = JSON.parse(evt.data) as {
           type?: string;
           report?: InvestigationReportView;
         };
         if (data.report) {
-          setReport(data.report);
-          if (data.report.citations[0]) {
-            setActiveCiteIndex(data.report.citations[0].index);
-          }
-          if (data.report.steps[0]) {
-            setActiveStepId(data.report.steps[0].id);
-          }
+          applyIncomingReport(data.report);
+        } else if (data.type === "progress") {
+          void refreshReport();
         }
-        if (data.type === "progress" && !data.report) void refreshReport();
         if (data.type === "complete" || data.type === "failed" || data.type === "cancelled") {
+          if (!data.report) void refreshReport();
           es.close();
         }
       } catch {
@@ -238,6 +273,7 @@ export function InvestigationsDashboard({
       }
     };
     es.onerror = () => {
+      if (stopped) return;
       if (pollTimer === null) {
         void refreshReport();
         pollTimer = window.setInterval(() => void refreshReport(), 2000);
@@ -249,6 +285,7 @@ export function InvestigationsDashboard({
     };
     return () => {
       stopped = true;
+      controller.abort();
       es.close();
       if (pollTimer !== null) window.clearInterval(pollTimer);
     };
@@ -265,14 +302,19 @@ export function InvestigationsDashboard({
   // Sync URL query params (?cite=&step=) when viewing a report
   useEffect(() => {
     if (useFixture || !report) return;
+    if (!shouldSyncInvestigationUrl(window.location.pathname, report.id)) return;
     const sp = new URLSearchParams();
-    if (activeCiteIndex) sp.set("cite", String(activeCiteIndex));
-    if (activeStepId) sp.set("step", activeStepId);
-    window.history.replaceState(
-      null,
-      "",
-      `/dashboard/investigations/${encodeURIComponent(report.id)}?${sp.toString()}`,
-    );
+    if (activeCiteIndex && report.citations.some((c) => c.index === activeCiteIndex)) {
+      sp.set("cite", String(activeCiteIndex));
+    }
+    if (activeStepId && report.steps.some((s) => s.id === activeStepId)) {
+      sp.set("step", activeStepId);
+    }
+    const query = sp.toString();
+    const targetUrl = query
+      ? `/dashboard/investigations/${encodeURIComponent(report.id)}?${query}`
+      : `/dashboard/investigations/${encodeURIComponent(report.id)}`;
+    window.history.replaceState(null, "", targetUrl);
   }, [activeCiteIndex, activeStepId, report, useFixture]);
 
   const selectCitation = useCallback(
@@ -383,10 +425,26 @@ export function InvestigationsDashboard({
         setSubmitError(payload?.error?.message ?? "Unable to start investigation.");
         return;
       }
+      const nextId = String(payload.investigation.id);
+      const pending = buildPendingInvestigationReport({
+        id: nextId,
+        workspaceId: report?.workspaceId ?? workspaceId ?? "",
+        repo: selectedRepo,
+        branch: report?.branch ?? "main",
+        question: promptText.trim(),
+        scope: scopeChip ?? null,
+        parentId: parentId ?? null,
+      });
+      setReport(pending);
+      setLocalHistory((prev) => upsertInvestigationHistory(prev, pending));
+      setActiveCiteIndex(0);
+      setActiveStepId("");
+      setHoveredCite(null);
+      setHistoryOpen(false);
       setQuestion("");
       setScopeChip(null);
       setNewMode(false);
-      router.push(`/dashboard/investigations/${encodeURIComponent(payload.investigation.id)}`);
+      router.push(`/dashboard/investigations/${encodeURIComponent(nextId)}`);
     } catch {
       setSubmitError("Network error while starting investigation.");
     } finally {
@@ -410,7 +468,23 @@ export function InvestigationsDashboard({
       });
       const payload = await res.json();
       if (res.ok && payload.investigation) {
-        router.push(`/dashboard/investigations/${encodeURIComponent(payload.investigation.id)}`);
+        const nextId = String(payload.investigation.id);
+        const pending = buildPendingInvestigationReport({
+          id: nextId,
+          workspaceId: report.workspaceId,
+          repo: report.repo,
+          branch: report.branch,
+          question: report.question,
+          scope: report.scope,
+          parentId: report.parentId,
+        });
+        setReport(pending);
+        setLocalHistory((prev) => upsertInvestigationHistory(prev, pending));
+        setActiveCiteIndex(0);
+        setActiveStepId("");
+        setHoveredCite(null);
+        setHistoryOpen(false);
+        router.push(`/dashboard/investigations/${encodeURIComponent(nextId)}`);
       }
     } finally {
       setIsSubmitting(false);
@@ -611,6 +685,7 @@ export function InvestigationsDashboard({
                     <Link
                       key={item.id}
                       href={`/dashboard/investigations/${encodeURIComponent(item.id)}`}
+                      prefetch={false}
                       onClick={() => setHistoryOpen(false)}
                       className="rounded-[6px] border border-[#E5E3EE] bg-[#FAF9FD] p-2 transition-colors hover:border-[#2A2FC9]"
                     >
@@ -634,78 +709,225 @@ export function InvestigationsDashboard({
 
         {/* Main workspace */}
         {!report || newMode ? (
-          <main className="mx-auto flex w-full max-w-[920px] flex-1 flex-col justify-center gap-4 px-4 py-8 lg:px-8">
-            <div className="dash-panel p-6">
-              <div className="flex items-center justify-between gap-2">
-                <h1 className="font-headline text-[20px] leading-[28px] font-semibold tracking-[-0.25px] text-[#14131F]">
+          <main className="relative flex flex-1 flex-col overflow-y-auto bg-[radial-gradient(ellipse_at_top,rgba(42,47,201,0.065),transparent_62%)] px-4 py-10 lg:px-8">
+            <div className="mx-auto flex w-full max-w-[840px] flex-1 flex-col justify-center gap-6">
+              {/* Hero header */}
+              <div className="flex flex-col items-center gap-3 text-center">
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {!aiEnabled ? (
+                    <span className="dash-badge-indigo inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#2A2FC9]" />
+                      AI Investigations paused
+                    </span>
+                  ) : selectedRepositoryExcluded ? (
+                    <span className="dash-badge-amber inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#D97706]" />
+                      Repository excluded
+                    </span>
+                  ) : !aiConfigured ? (
+                    <span className="dash-badge-amber inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#D97706]" />
+                      {aiStatus === "unavailable" ? "Ollama unavailable" : "AI provider not configured"}
+                    </span>
+                  ) : aiStatus === "operational" ? (
+                    <span className="dash-badge-indigo inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#16A34A]" />
+                      Ollama operational
+                    </span>
+                  ) : null}
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E5E3EE] bg-white/90 px-3 py-1 text-xs font-medium text-[#5D5C70] shadow-xs">
+                    <ShieldCheck aria-hidden="true" className="h-3.5 w-3.5 text-[#2A2FC9]" />
+                    Source-grounded · Line-verified
+                  </span>
+                </div>
+
+                <h1 className="font-headline text-[28px] leading-[34px] font-semibold tracking-[-0.4px] text-[#14131F] sm:text-[32px] sm:leading-[38px]">
                   Start an AI Investigation
                 </h1>
-                {!aiEnabled ? (
-                  <span className="dash-badge-indigo rounded-full px-2.5 py-0.5 text-xs font-medium">AI Investigations paused</span>
-                ) : selectedRepositoryExcluded ? (
-                  <span className="dash-badge-amber rounded-full px-2.5 py-0.5 text-xs font-medium">Repository excluded</span>
-                ) : !aiConfigured ? (
-                  <span className="dash-badge-amber rounded-full px-2.5 py-0.5 text-xs font-medium">
-                    AI provider not configured
-                  </span>
-                ) : null}
-              </div>
-              <p className="mt-1 text-[13px] leading-[18px] text-[#5D5C70]">
-                Ask an architectural or behavioral question about an indexed repository. Every claim is verified against stored code and graph edges.
-              </p>
-
-              <div className="mt-4 flex flex-wrap items-center gap-2">
-                <label className="text-xs font-medium text-[#5D5C70]">
-                  Repository:
-                  <select
-                    value={selectedRepo}
-                    onChange={(e) => setSelectedRepo(e.target.value)}
-                    className="ml-2 rounded-[6px] border border-[#E5E3EE] bg-white px-2.5 py-1 font-rt-mono text-xs text-[#14131F]"
-                  >
-                    {repositories.map((r) => (
-                      <option key={r.id} value={r.fullName}>
-                        {r.fullName}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              <textarea
-                rows={3}
-                value={question}
-                onChange={(e) => setQuestion(e.target.value)}
-                disabled={!aiEnabled || !aiConfigured || selectedRepositoryExcluded || isSubmitting}
-                placeholder={
-                  !aiEnabled
-                    ? "AI Investigations are paused for this workspace."
-                    : selectedRepositoryExcluded
-                      ? "This repository is excluded from AI Investigations."
-                    : aiConfigured
-                    ? "Ask a question about this repository... (e.g. Where are refund ledger entries written?)"
-                    : "AI provider not configured — set AI_PROVIDER, AI_API_KEY, and AI_MODEL to run live investigations."
-                }
-                className="mt-3 w-full resize-none rounded-[6px] border border-[#E5E3EE] bg-[#FAF9FD] p-3 text-[13px] leading-[18px] text-[#14131F] outline-none focus:border-[#2A2FC9] disabled:opacity-60"
-              />
-
-              {submitError ? (
-                <p role="alert" className="mt-2 flex items-center gap-1.5 text-xs text-[#991B1B]">
-                  <AlertCircle aria-hidden="true" className="h-3.5 w-3.5" />
-                  {submitError}
+                <p className="max-w-[56ch] text-[14px] leading-[21px] text-[#5D5C70]">
+                  Ask an architectural or behavioral question about an indexed repository. Every claim is verified against stored code and graph edges.
                 </p>
-              ) : null}
-
-              <div className="mt-3 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  disabled={!aiEnabled || !aiConfigured || selectedRepositoryExcluded || !question.trim() || isSubmitting}
-                  onClick={() => void handleStartInvestigation(question)}
-                  className="dash-bg-accent inline-flex items-center gap-1.5 rounded-[6px] px-4 py-1.5 text-[12px] leading-[16px] font-medium text-white hover:bg-[#2226CA] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />
-                  <span>{isSubmitting ? "Starting..." : "Investigate"}</span>
-                </button>
               </div>
+
+              {/* Elevated composer card */}
+              <div className="overflow-hidden rounded-2xl border border-[#E5E3EE] bg-white shadow-[0_14px_40px_-18px_rgba(20,19,31,0.14)] transition-shadow focus-within:border-[#2A2FC9]/60 focus-within:shadow-[0_16px_44px_-16px_rgba(42,47,201,0.18)]">
+                {/* Repository bar */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#EFEFF5] bg-[#FAF9FD] px-4 py-2.5 sm:px-5">
+                  <label className="flex min-w-0 items-center gap-2 text-xs font-medium text-[#5D5C70]">
+                    <FolderGit2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[#2A2FC9]" />
+                    <span className="shrink-0">Repository</span>
+                    <select
+                      value={selectedRepo}
+                      onChange={(e) => setSelectedRepo(e.target.value)}
+                      className="max-w-[280px] truncate rounded-lg border border-[#E5E3EE] bg-white px-2.5 py-1 font-rt-mono text-xs font-medium text-[#14131F] outline-none transition-colors hover:border-[#C7CBF7] focus:border-[#2A2FC9]"
+                    >
+                      {repositories.map((r) => (
+                        <option key={r.id} value={r.fullName}>
+                          {r.fullName}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[#E5E3EE] bg-white px-2 py-0.5 font-rt-mono text-[11px] text-[#5D5C70]">
+                    <GitBranch aria-hidden="true" className="h-3 w-3 text-[#8E8DA0]" />
+                    {repositories.find((r) => r.fullName === selectedRepo)?.branch ?? "main"}
+                  </span>
+                </div>
+
+                {/* Question editor */}
+                <div className="p-4 sm:p-5">
+                  <textarea
+                    rows={4}
+                    value={question}
+                    onChange={(e) => setQuestion(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        if (aiEnabled && aiConfigured && !selectedRepositoryExcluded && question.trim() && !isSubmitting) {
+                          void handleStartInvestigation(question);
+                        }
+                      }
+                    }}
+                    disabled={!aiEnabled || !aiConfigured || selectedRepositoryExcluded || isSubmitting}
+                    placeholder={
+                      !aiEnabled
+                        ? "AI Investigations are paused for this workspace."
+                        : selectedRepositoryExcluded
+                          ? "This repository is excluded from AI Investigations."
+                        : aiConfigured
+                        ? "Ask a question about this repository... (e.g. Where are refund ledger entries written?)"
+                        : aiProviderStatusMessage(aiStatus) ?? "AI provider unavailable."
+                    }
+                    className="w-full resize-none border-0 bg-transparent text-[14px] leading-[22px] text-[#14131F] outline-none placeholder:text-[#8E8DA0] disabled:opacity-60"
+                  />
+
+                  {submitError ? (
+                    <p role="alert" className="mt-2 flex items-center gap-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs text-[#991B1B]">
+                      <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                      <span>{submitError}</span>
+                    </p>
+                  ) : null}
+
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#F0EFF6] pt-3">
+                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#767589]">
+                      <span className="inline-flex items-center gap-1">
+                        <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5 text-[#2A2FC9]" />
+                        Exact line citations
+                      </span>
+                      <span className="hidden items-center gap-1 sm:inline-flex">
+                        <Blocks aria-hidden="true" className="h-3.5 w-3.5 text-[#2A2FC9]" />
+                        Graph-verified relationships
+                      </span>
+                      <span className="hidden font-rt-mono text-[11px] text-[#8E8DA0] md:inline">
+                        ⌘/Ctrl + Enter
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={!aiEnabled || !aiConfigured || selectedRepositoryExcluded || !question.trim() || isSubmitting}
+                      onClick={() => void handleStartInvestigation(question)}
+                      className="dash-bg-accent inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-[13px] leading-[18px] font-medium text-white shadow-[0_6px_16px_-6px_rgba(42,47,201,0.55)] transition-all hover:-translate-y-px hover:bg-[#2226CA] disabled:translate-y-0 disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none"
+                    >
+                      <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />
+                      <span>{isSubmitting ? "Starting..." : "Investigate"}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Starter prompts */}
+              <div className="flex flex-col gap-2.5">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#767589]">
+                  Suggested starting questions
+                </p>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {[
+                    {
+                      label: "Database client",
+                      prompt: "How is the database client initialized?",
+                      icon: Database,
+                    },
+                    {
+                      label: "Authentication",
+                      prompt: "Which file initializes authentication?",
+                      icon: ShieldCheck,
+                    },
+                    {
+                      label: "Configuration",
+                      prompt: "Where is application configuration loaded?",
+                      icon: Settings2,
+                    },
+                    {
+                      label: "Server startup",
+                      prompt: "Where does the application server start?",
+                      icon: Terminal,
+                    },
+                  ].map((starter) => {
+                    const Icon = starter.icon;
+                    return (
+                      <button
+                        key={starter.prompt}
+                        type="button"
+                        disabled={!aiEnabled || !aiConfigured || selectedRepositoryExcluded || isSubmitting}
+                        onClick={() => setQuestion(starter.prompt)}
+                        className="group flex items-start justify-between gap-3 rounded-xl border border-[#E5E3EE] bg-white/85 px-3.5 py-3 text-left transition-all hover:border-[#C7CBF7] hover:bg-white hover:shadow-xs disabled:cursor-not-allowed disabled:opacity-55"
+                      >
+                        <div className="flex min-w-0 items-start gap-2.5">
+                          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#F3F4FE] text-[#2A2FC9] transition-colors group-hover:bg-[#2A2FC9] group-hover:text-white">
+                            <Icon aria-hidden="true" className="h-3.5 w-3.5" />
+                          </span>
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#767589]">
+                              {starter.label}
+                            </p>
+                            <p className="mt-0.5 text-[13px] leading-[18px] font-medium text-[#14131F]">
+                              {starter.prompt}
+                            </p>
+                          </div>
+                        </div>
+                        <ArrowUpRight aria-hidden="true" className="mt-1 h-3.5 w-3.5 shrink-0 text-[#9A99AC] transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[#2A2FC9]" />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Recent investigations strip */}
+              {history.length > 0 ? (
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#767589]">
+                      Recent investigations
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setHistoryOpen(true)}
+                      className="text-xs font-medium text-[#2A2FC9] hover:underline"
+                    >
+                      View all ({history.length})
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    {history.slice(0, 3).map((item) => (
+                      <Link
+                        key={item.id}
+                        href={`/dashboard/investigations/${encodeURIComponent(item.id)}`}
+                        prefetch={false}
+                        className="group flex flex-col justify-between gap-2 rounded-xl border border-[#E5E3EE] bg-white/85 p-3 transition-all hover:border-[#C7CBF7] hover:bg-white hover:shadow-xs"
+                      >
+                        <p className="line-clamp-2 text-[13px] leading-[18px] font-medium text-[#14131F] group-hover:text-[#2A2FC9]">
+                          {item.question}
+                        </p>
+                        <div className="flex items-center justify-between gap-2 font-rt-mono text-[11px] text-[#767589]">
+                          <span className="truncate">{item.repo.split("/").pop() ?? item.repo}</span>
+                          <span className="shrink-0">{relativeTime(item.updatedAt)}</span>
+                        </div>
+                      </Link>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
             </div>
           </main>
         ) : (
@@ -798,9 +1020,10 @@ export function InvestigationsDashboard({
                       <h2 className="text-[12px] leading-[16px] font-semibold uppercase tracking-[0.1em] text-[#5D5C70]">
                         Short answer
                       </h2>
-                      <p className="text-[15px] leading-[22px] text-[#14131F]">
+                      <p className="text-[15px] leading-[24px] text-[#14131F]">
                         {report.shortAnswer.length ? report.shortAnswer.map((seg, idx) => (
                           <span key={idx}>
+                            {idx > 0 ? " " : ""}
                             {renderInlineCodeCopy(seg.text)}
                             {seg.citationIndex ? <button
                               type="button"
@@ -814,9 +1037,10 @@ export function InvestigationsDashboard({
                                 if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
                                 setHoveredCite(null);
                               }}
+                              title={seg.basis === "RELATIONSHIP" ? "Confirmed relationship" : "Direct source observation"}
                               aria-label={`Open citation ${seg.citationIndex}`}
-                              className={`mx-1 inline-flex items-center rounded-[4px] border px-1.5 py-0.5 font-rt-mono text-[12px] leading-[16px] font-medium transition-colors ${
-                                activeCiteIndex === seg.citationIndex ? "inv-cite-active" : "border-[#E5E3EE] bg-white text-[#2A2FC9] hover:border-[#2A2FC9]"
+                              className={`mx-1 inline-flex items-center rounded-[5px] border px-1.5 py-0.5 font-rt-mono text-[11px] leading-[15px] font-semibold transition-colors ${
+                                activeCiteIndex === seg.citationIndex ? "inv-cite-active" : "border-[#D7D5E8] bg-[#F5F4FB] text-[#2A2FC9] hover:border-[#2A2FC9]"
                               }`}
                             >[{seg.citationIndex}]</button> : null}
                           </span>
@@ -855,7 +1079,7 @@ export function InvestigationsDashboard({
                                     primaryCite?.filePath.split("/").pop() ?? "";
                                   return (
                                     <li key={step.id} className="step-item relative">
-                                      <span className={`step-dot absolute -left-[25px] top-[6px] z-10 flex h-4 w-4 items-center justify-center rounded-full font-rt-mono text-[10px] ${isActive ? "bg-[#2A2FC9] text-white" : "border border-[#E5E3EE] bg-white text-[#5D5C70]"}`}>
+                                      <span className={`step-dot absolute -left-[25px] top-[7px] z-10 flex h-4 w-4 items-center justify-center rounded-full font-rt-mono text-[10px] ${isActive ? "bg-[#2A2FC9] text-white" : "border border-[#E5E3EE] bg-white text-[#5D5C70]"}`}>
                                         {step.order}
                                       </span>
                                       <button
@@ -865,14 +1089,16 @@ export function InvestigationsDashboard({
                                           setActiveStepId(step.id);
                                           if (primaryCiteIdx) selectCitation(primaryCiteIdx, step.id);
                                         }}
-                                        className={`flex w-full flex-col gap-1 rounded-[4px] border border-transparent px-2 py-1 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A2FC9] ${isActive ? "inv-step-active" : "hover:bg-[#FAF9FD]"}`}
+                                        className={`flex w-full flex-col gap-1 rounded-[8px] border border-transparent px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2A2FC9] ${isActive ? "inv-step-active" : "hover:bg-[#FAF9FD]"}`}
                                       >
-                                        <span className="flex min-w-0 flex-wrap items-start justify-between gap-2">
-                                          <span className="text-[16px] leading-[24px] font-semibold tracking-[-0.1px] text-[#14131F]">{step.heading}</span>
-                                          <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${step.resolved ? "dash-badge-ready" : "dash-badge-amber"}`}>{step.resolved ? "Verified" : "Unverified"}</span>
-                                          {primaryCite ? <span title={`${primaryCite.filePath} L${primaryCite.startLine}-${primaryCite.endLine}`} className="max-w-[180px] shrink-0 truncate font-rt-mono text-[12px] leading-[16px] font-medium text-[#2A2FC9]">[{primaryCite.index}] {fileName} L{primaryCite.startLine}-{primaryCite.endLine}</span> : null}
+                                        <span className="flex w-full min-w-0 items-baseline justify-between gap-3">
+                                          <span className="text-[15px] leading-[22px] font-semibold tracking-[-0.1px] text-[#14131F]">{step.heading}</span>
+                                          <span className="flex shrink-0 items-center gap-2">
+                                            {!step.resolved ? <span className="dash-badge-amber rounded-full px-2 py-0.5 text-[10px] font-medium">Unverified</span> : null}
+                                            {primaryCite ? <span title={`${primaryCite.filePath} L${primaryCite.startLine}-${primaryCite.endLine}`} className="max-w-[210px] truncate font-rt-mono text-[12px] leading-[16px] font-medium text-[#2A2FC9]">[{primaryCite.index}] {fileName} L{primaryCite.startLine}-{primaryCite.endLine}</span> : null}
+                                          </span>
                                         </span>
-                                        <span className="text-[13px] leading-[18px] text-[#5D5C70]">{renderInlineCodeCopy(step.description)}</span>
+                                        <span className="text-[13px] leading-[19px] text-[#5D5C70]">{renderInlineCodeCopy(step.description)}</span>
                                       </button>
                                     </li>
                                   );
@@ -911,6 +1137,12 @@ export function InvestigationsDashboard({
                             <p className="text-[13px] leading-[18px] text-[#5D5C70]">
                               {renderInlineCodeCopy(marker.body)}
                             </p>
+                            {marker.citationIndices?.map((index) => (
+                              <button key={index} type="button" onClick={() => selectCitation(index)}
+                                className="self-start font-rt-mono text-xs text-[#2A2FC9] underline">
+                                Source [{index}]
+                              </button>
+                            ))}
                           </div>
                         ))}
                       </div>
@@ -1052,6 +1284,11 @@ export function InvestigationsDashboard({
                       </div>
                     </div>
 
+                    <div className="font-rt-mono text-[11px] text-[#5D5C70]">
+                      {activeCitation.repositoryName ?? report.repo} · {activeCitation.evidenceType === "RELATIONSHIP" ? "Confirmed relationship" : "Source"}
+                      {activeCitation.relationship ? ` · ${activeCitation.relationship.source} ${activeCitation.relationship.type} ${activeCitation.relationship.target}` : ""}
+                    </div>
+
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span
                         title={activeCitation.symbol ?? undefined}
@@ -1080,8 +1317,17 @@ export function InvestigationsDashboard({
                           className="inline-flex items-center gap-1 rounded-[4px] border border-[#E5E3EE] bg-white px-2 py-0.5 text-[12px] leading-[16px] font-medium text-[#14131F] hover:bg-[#F7F7FA]"
                         >
                           <Code2 aria-hidden="true" className="h-3 w-3" />
-                          <span>Open file</span>
+                          <span>Current file</span>
                         </Link>
+                        {activeCitation.commitSha && /^[a-f0-9]{40}$/i.test(activeCitation.commitSha)
+                          && /^[\w.-]+\/[\w.-]+$/.test(report.repo) ? (
+                          <a
+                            href={`https://github.com/${report.repo}/blob/${activeCitation.commitSha}/${activeCitation.filePath.split("/").map(encodeURIComponent).join("/")}#L${activeCitation.startLine}-L${activeCitation.endLine}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center rounded-[4px] border border-[#E5E3EE] bg-white px-2 py-0.5 text-[12px] font-medium text-[#14131F] hover:bg-[#F7F7FA]"
+                          >View at commit</a>
+                        ) : null}
                         <Link
                           href={`/dashboard/architecture?workspace=${encodeURIComponent(report.workspaceId)}&repo=${encodeURIComponent(report.repo)}&q=${encodeURIComponent(activeCitation.symbol ?? activeCitation.filePath)}`}
                           className="inline-flex items-center gap-1 rounded-[4px] border border-[#E5E3EE] bg-white px-2 py-0.5 text-[12px] leading-[16px] font-medium text-[#14131F] hover:bg-[#F7F7FA]"

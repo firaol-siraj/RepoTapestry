@@ -23,6 +23,7 @@ export const deleteWorkspaceInvestigationsSchema = z.object({
 const PROVIDER_NAMES: Readonly<Record<string, string>> = {
   anthropic: "Anthropic",
   openai: "OpenAI",
+  ollama: "Ollama",
   stub: "Local test provider",
 };
 

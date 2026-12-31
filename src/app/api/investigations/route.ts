@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { requireApiUserId } from "@/lib/auth-session";
 import { toHttpErrorResponse } from "@/lib/services/errors";
 import {
@@ -6,6 +6,8 @@ import {
   listInvestigationsForUser,
 } from "@/lib/services/investigation-pipeline-service";
 import { enforceUserRateLimit } from "@/lib/services/rate-limit";
+
+export const maxDuration = 300;
 
 export async function GET(request: Request): Promise<NextResponse> {
   try {
@@ -27,7 +29,7 @@ export async function POST(request: Request): Promise<NextResponse> {
     const userId = await requireApiUserId();
     enforceUserRateLimit(userId, "investigations-create", 20, 60_000);
     const body: unknown = await request.json();
-    const investigation = await createAndStartInvestigation(userId, body);
+    const investigation = await createAndStartInvestigation(userId, body, { schedule: after });
     return NextResponse.json({ investigation }, { status: 201 });
   } catch (error) {
     return toHttpErrorResponse(error);

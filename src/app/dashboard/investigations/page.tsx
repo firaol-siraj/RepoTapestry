@@ -4,7 +4,7 @@ import localFont from "next/font/local";
 import { InvestigationsDashboard } from "@/components/investigations/investigations-dashboard";
 import type { DashboardSearchRepository } from "@/components/dashboard/dashboard-header";
 import type { DashboardWorkspaceLink } from "@/components/dashboard/dashboard-sidebar";
-import { isAiProviderConfigured } from "@/lib/ai/provider";
+import { getAiProviderStatus } from "@/lib/ai/provider";
 import { requireAuth } from "@/lib/auth-session";
 import { listInvestigationsForUser } from "@/lib/services/investigation-pipeline-service";
 import { listRepositoriesForWorkspace } from "@/lib/services/repository-service";
@@ -107,7 +107,7 @@ async function AuthenticatedInvestigationsContent({ searchParams }: Investigatio
       useFixture={false}
       initialHistory={history}
       initialNewMode
-      aiConfigured={isAiProviderConfigured()}
+      aiStatus={await getAiProviderStatus()}
       aiEnabled={selectedWorkspace?.aiInvestigationsEnabled ?? true}
       initialRepoFullName={params.repo ?? undefined}
       initialComposerPrompt={params.q ?? ""}
