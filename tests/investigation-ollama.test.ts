@@ -226,4 +226,43 @@ describe("Ollama investigation workflow", () => {
     assert.equal(f.result.status, "ANSWERED");
     assert.equal((f.result.answer as unknown[]).length, 1);
   });
+
+  it("stops after one bounded retry and fails honestly when retry also returns invalid JSON", async () => {
+    setup();
+    const f = fixture();
+    let calls = 0;
+    mockOllama(() => {
+      calls++;
+      return json({ done_reason: "length", message: { content: '{"shortAnswer":[{"text":"cut' } });
+    });
+    await runInvestigationPipeline("inv", "repo", "Where is invoice saved?", null, { db: f.db as never });
+    assert.equal(calls, 2);
+    assert.equal(f.result.status, "FAILED");
+    assert.match(f.result.errorMessage ?? "", /truncated/);
+  });
+
+  it("retries once when first attempt triggers missing-quote-or-symbol and recovers on valid line reference", async () => {
+    setup();
+    const f = fixture("export function createInvoice() {\n\n  return saveInvoice();\n}");
+    let calls = 0;
+    mockOllama(() => {
+      calls++;
+      if (calls === 1) {
+        return json({ message: { content: JSON.stringify({
+          shortAnswer: [{ text: "Blank line.", citationIndex: 1, claim: { kind: "source" } }],
+          steps: [],
+          citations: [{ index: 1, filePath: "src/invoice.ts", startLine: 2, endLine: 2 }],
+        }) } });
+      }
+      return json({ message: { content: JSON.stringify({
+        shortAnswer: [{ text: "Saves invoice.", citationIndex: 1, claim: { kind: "source" } }],
+        steps: [{ phase: "Save", heading: "Save", description: "Calls saveInvoice", citationIndices: [1], claim: { kind: "source" } }],
+        citations: [{ index: 1, filePath: "src/invoice.ts", startLine: 3, endLine: 3 }],
+      }) } });
+    });
+    await runInvestigationPipeline("inv", "repo", "Where is invoice saved?", null, { db: f.db as never });
+    assert.equal(calls, 2);
+    assert.equal(f.result.status, "ANSWERED");
+    assert.equal((f.result.answer as unknown[]).length, 1);
+  });
 });

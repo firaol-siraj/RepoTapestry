@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { budgetInvestigationContext, ContextBudgetError, OLLAMA_TEMPLATE_RESERVE } from "../src/lib/investigations/context-budget";
+import { budgetInvestigationContext, budgetStageContext, ContextBudgetError, OLLAMA_TEMPLATE_RESERVE } from "../src/lib/investigations/context-budget";
 import type { SourceWindow } from "../src/lib/investigations/retrieval";
 
 function windowFor(filePath: string, lines: string[], startLine = 1): SourceWindow {
@@ -136,5 +136,122 @@ describe("local investigation context budget", () => {
     assert.equal(result.previousAnswerOmitted, true);
     assert.match(result.user, /PREVIOUS QUESTION: Where is invoice/);
     assert.doesNotMatch(result.user, /x{100}/);
+  });
+});
+
+describe("stage-aware investigation context budget", () => {
+  it("budgets 1-3 focused windows with compact verified notes and stays within inputLimit", () => {
+    const result = budgetStageContext({
+      system: "Return JSON.",
+      question: "Trace login flow to database",
+      stageLabel: "Stage 1/3",
+      verifiedNotes: [
+        { id: "n1", filePath: "src/components/login-form.tsx", summary: "Submits credentials to /api/login.", citationIndices: [1], symbol: "LoginForm" },
+      ],
+      priorFilePaths: ["src/components/login-form.tsx"],
+      windows: [
+        { ...windowFor("src/app/api/login/route.ts", ["export async function POST(req) {", "  return authenticate(req);", "}"]), ranking: { score: 10, reasons: ["entry"] } },
+        { ...windowFor("src/lib/auth.ts", ["export function authenticate(req) {", "  return findUser();", "}"]), ranking: { score: 9, reasons: ["execution"] } },
+        { ...windowFor("src/lib/user.ts", ["export function findUser() {", "  return prisma.user.findFirst();", "}"]), ranking: { score: 8, reasons: ["execution"] } },
+        { ...windowFor("src/lib/extra.ts", ["export const extra = 1;"]), ranking: { score: 1, reasons: [] } },
+      ],
+      relationships: [
+        { source: "POST", target: "authenticate", type: "CALLS", filePath: "src/app/api/login/route.ts", line: 2, targetFilePath: "src/lib/auth.ts" },
+        { source: "LoginForm", target: "POST", type: "CALLS", filePath: "src/components/login-form.tsx", line: 5, targetFilePath: "src/app/api/login/route.ts" },
+      ],
+      contextTokens: 4096,
+      outputTokens: 512,
+      maxWindows: 3,
+    });
+
+    assert.equal(result.windows.length, 3);
+    assert.equal(result.omittedWindows, 1);
+    assert.equal(result.includedNotes.length, 1);
+    assert.equal(result.relationships.length, 1);
+    assert.ok(result.estimatedInputTokens <= result.inputLimit);
+    assert.match(result.user, /VERIFIED NOTES FROM PRIOR STAGES/);
+    assert.match(result.user, /STAGE: Stage 1\/3/);
+  });
+
+  it("splits an oversized window at line boundaries around anchorLine instead of throwing ContextBudgetError", () => {
+    const lines = Array.from({ length: 60 }, (_, i) => `const statement${i + 1} = "value_${"x".repeat(25)}";`);
+    const result = budgetStageContext({
+      system: "Return JSON.",
+      question: "How does handler work?",
+      windows: [{
+        ...windowFor("src/handler.ts", lines, 10),
+        ranking: { score: 10, reasons: ["execution"], anchorLine: 35 },
+      }],
+      relationships: [],
+      contextTokens: 4096,
+      outputTokens: 1024,
+    });
+
+    assert.equal(result.splitWindows, 1);
+    assert.equal(result.windows.length, 1);
+    const w = result.windows[0]!;
+    assert.ok(w.startLine <= 35 && w.endLine >= 35, "Anchor line 35 must remain inside the split window");
+    assert.ok(w.lines.length < 60);
+    assert.ok(result.estimatedInputTokens <= result.inputLimit);
+  });
+
+  it("caps verified notes so they cannot starve source windows and throws only when system+question exceed inputLimit", () => {
+    const notes = Array.from({ length: 20 }, (_, i) => ({
+      id: `n${i}`,
+      filePath: `src/file${i}.ts`,
+      summary: "Detailed finding ".repeat(10),
+      citationIndices: [i + 1],
+    }));
+    const result = budgetStageContext({
+      system: "Return JSON.",
+      question: "How does auth work?",
+      verifiedNotes: notes,
+      windows: [windowFor("src/auth.ts", ["export function login() { return true; }"])],
+      relationships: [],
+      contextTokens: 4096,
+      outputTokens: 1024,
+    });
+
+    assert.ok(result.omittedNotes > 0);
+    assert.equal(result.windows.length, 1);
+
+    assert.throws(() => budgetStageContext({
+      system: "Return JSON.",
+      question: "x".repeat(3000),
+      windows: [],
+      relationships: [],
+      contextTokens: 4096,
+      outputTokens: 1024,
+    }), ContextBudgetError);
+  });
+
+  it("prioritizes all fitting verified notes over redundant raw windows when prioritizeNotes is true", () => {
+    const notes = Array.from({ length: 5 }, (_, i) => ({
+      id: `n${i + 1}`,
+      filePath: `src/step${i + 1}.ts`,
+      summary: `Step ${i + 1} validates and delegates payload to step ${i + 2}.`,
+      citationIndices: [i + 1],
+      symbol: `step${i + 1}`,
+    }));
+    const rawWindows = [
+      windowFor("src/step1.ts", Array.from({ length: 20 }, (_, i) => `const raw${i} = "value";`)),
+      windowFor("src/step2.ts", Array.from({ length: 20 }, (_, i) => `const raw2_${i} = "value";`)),
+    ];
+    const result = budgetStageContext({
+      system: "Synthesize explanation.",
+      question: "Trace the workflow across all 5 steps.",
+      verifiedNotes: notes,
+      windows: rawWindows,
+      relationships: [],
+      contextTokens: 4096,
+      outputTokens: 1024,
+      maxWindows: 3,
+      prioritizeNotes: true,
+    });
+
+    assert.equal(result.omittedNotes, 0);
+    assert.equal(result.includedNotes.length, 5);
+    assert.ok(result.windows.length >= 1, "Remaining budget should still preserve source window evidence");
+    assert.ok(result.estimatedInputTokens <= result.inputLimit);
   });
 });

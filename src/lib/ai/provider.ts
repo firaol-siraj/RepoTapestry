@@ -46,10 +46,28 @@ export function getOllamaContextTokens(): number {
   return Number.isSafeInteger(parsed) && parsed >= 2048 && parsed <= 32768 ? parsed : 4096;
 }
 
+export type OllamaInvestigationStage = "default" | "extraction" | "synthesis";
+
 export function getOllamaInvestigationOutputTokens(maxOutputTokens: number, contextTokens: number): number {
   const parsed = Number(process.env.OLLAMA_INVESTIGATION_OUTPUT_TOKENS ?? 1024);
   const requested = Number.isSafeInteger(parsed) && parsed >= 256 ? parsed : 1024;
   return Math.min(requested, maxOutputTokens, Math.floor(contextTokens / 3));
+}
+
+export function getOllamaStageOutputTokens(
+  stage: OllamaInvestigationStage,
+  maxOutputTokens: number,
+  contextTokens: number,
+): number {
+  const ceiling = Math.min(maxOutputTokens, Math.floor(contextTokens / 3));
+  if (stage === "extraction") {
+    return Math.min(512, ceiling);
+  }
+  if (stage === "synthesis") {
+    const base = getOllamaInvestigationOutputTokens(maxOutputTokens, contextTokens);
+    return Math.min(Math.max(base, 1024), ceiling);
+  }
+  return getOllamaInvestigationOutputTokens(maxOutputTokens, contextTokens);
 }
 
 function getOllamaBaseUrl(): string | null {
@@ -129,6 +147,7 @@ export async function getAiProviderStatus(): Promise<import("./status").AiProvid
 
 const ollamaResponseSchema = z.object({
   message: z.object({ content: z.string().min(1) }),
+  done_reason: z.string().optional(),
   prompt_eval_count: z.number().int().nonnegative().optional(),
   eval_count: z.number().int().nonnegative().optional(),
 });
@@ -198,7 +217,7 @@ export async function generateStructured<T extends z.ZodTypeAny>(
   stubGenerator?: (input: { system: string; user: string }) => unknown,
 ): Promise<GenerateStructuredResult<z.infer<T>>> {
   const base = getAiProviderConfig();
-  const config = base
+  const merged = base
     ? { ...base, ...options.configOverride }
     : options.configOverride?.provider === "stub"
       ? {
@@ -209,6 +228,16 @@ export async function generateStructured<T extends z.ZodTypeAny>(
           maxOutputTokens: getAiMaxOutputTokens(),
         }
       : null;
+
+  const config = merged && merged.provider === "ollama" && merged.ollamaContextTokens
+    ? {
+        ...merged,
+        maxOutputTokens: Math.min(
+          merged.maxOutputTokens,
+          Math.max(256, Math.floor(merged.ollamaContextTokens / 3)),
+        ),
+      }
+    : merged;
 
   if (!config) {
     throw new ServiceError(
@@ -268,7 +297,20 @@ export async function generateStructured<T extends z.ZodTypeAny>(
         throw await ollamaHttpError(response);
       }
       const body = ollamaResponseSchema.parse(await response.json());
-      const data = options.schema.parse(extractJsonObject(body.message.content));
+      let rawContent: unknown;
+      try {
+        rawContent = extractJsonObject(body.message.content);
+      } catch (error) {
+        if (body.done_reason === "length") {
+          throw new GenerationError(
+            "invalid-output",
+            "Ollama output was truncated before completing the structured JSON response. Narrow the question or increase OLLAMA_INVESTIGATION_OUTPUT_TOKENS.",
+            { category: "truncated" },
+          );
+        }
+        throw error;
+      }
+      const data = options.schema.parse(rawContent);
       return {
         data, provider: "ollama", model: config.model,
         inputTokens: body.prompt_eval_count ?? null,

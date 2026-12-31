@@ -64,6 +64,90 @@ export function investigationTerms(question: string): string[] {
   return [...new Set(words(question).filter((word) => !STOP_WORDS.has(word)))].slice(0, 12);
 }
 
+export const MAX_SOURCE_WINDOW_LINES = 60;
+export const DEFAULT_WINDOW_OVERLAP_LINES = 10;
+
+export function normalizeScopePrefix(scope: string | null | undefined): string | null {
+  if (!scope) return null;
+  const normalized = scope
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/|\/)+/, "")
+    .replace(/\/+$/, "");
+  return normalized.length > 0 ? normalized : null;
+}
+
+export function isFileInScope(filePath: string, scope: string | null | undefined): boolean {
+  const normalizedScope = normalizeScopePrefix(scope);
+  if (!normalizedScope) return true;
+  const normalizedPath = filePath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/|\/)+/, "");
+  return normalizedPath === normalizedScope || normalizedPath.startsWith(`${normalizedScope}/`);
+}
+
+export type InvestigationQuestionKind =
+  | "location"
+  | "implementation"
+  | "workflow"
+  | "architecture"
+  | "why";
+
+export interface QuestionClassification {
+  readonly kind: InvestigationQuestionKind;
+  readonly complexity: "simple" | "moderate" | "complex";
+  readonly expectedPhases: readonly string[];
+}
+
+export function classifyInvestigationQuestion(question: string): QuestionClassification {
+  const normalized = question.trim().toLowerCase();
+  const isArchitecture = /\b(overall\s+architecture|architecture|major\s+modules|modules\s+interact|system\s+design|codebase\s+structure)\b/i.test(normalized);
+  const isWorkflow = /\b(trace|end[\s-]to[\s-]end|workflow|lifecycle|from\s+.+\s+to\s+|from\s+.+\s+until|when\s+a\s+user|processes\s+a\s+request|request\s+flow)\b/i.test(normalized);
+  const isWhy = /^\s*why\b|\b(why\s+does|why\s+is|reason\s+for|rationale)\b/i.test(normalized);
+  const isLocation = (/^\s*(which|where)\b/i.test(normalized))
+    && !isWorkflow && !isArchitecture && !/\b(how|why|explain|trace)\b/i.test(normalized);
+
+  if (isArchitecture) {
+    return { kind: "architecture", complexity: "complex", expectedPhases: ["overview", "modules", "interactions"] };
+  }
+  if (isWorkflow) {
+    return {
+      kind: "workflow",
+      complexity: "complex",
+      expectedPhases: ["entry", "auth", "validation", "service", "database", "response"],
+    };
+  }
+  if (isWhy) {
+    return { kind: "why", complexity: "moderate", expectedPhases: ["implementation", "rationale"] };
+  }
+  if (isLocation) {
+    return { kind: "location", complexity: "simple", expectedPhases: ["location"] };
+  }
+  return { kind: "implementation", complexity: "moderate", expectedPhases: ["entry", "implementation"] };
+}
+
+export function extractApiRouteHints(text: string): string[] {
+  // Match both static /api/... paths and template-literal /api/.../${expr}/... paths.
+  const matches = text.match(/\/api\/(?:[a-zA-Z0-9_[\]/-]+|\$\{[^}]+\})+/g) ?? [];
+  const candidates = new Set<string>();
+  for (const raw of matches) {
+    const normalized = raw
+      .replace(/\$\{[^}]+\}/g, "[id]")
+      .replace(/\/{2,}/g, "/")
+      .replace(/\/+$/, "")
+      .replace(/^\/+/, "");
+    if (!normalized) continue;
+    candidates.add(`src/app/${normalized}/route.ts`);
+    candidates.add(`src/app/${normalized}/route.tsx`);
+    candidates.add(`src/app/${normalized}/route.js`);
+    candidates.add(`app/${normalized}/route.ts`);
+    candidates.add(`src/pages/${normalized}.ts`);
+    candidates.add(`pages/${normalized}.ts`);
+  }
+  return [...candidates];
+}
+
 export interface InvestigationQuery {
   readonly terms: readonly string[];
   readonly searchTerms: readonly string[];
@@ -73,6 +157,8 @@ export interface InvestigationQuery {
   readonly startup?: boolean;
   readonly authentication?: boolean;
   readonly database?: boolean;
+  readonly apiFlow?: boolean;
+  readonly architecture?: boolean;
 }
 
 export function buildInvestigationQuery(question: string): InvestigationQuery {
@@ -85,6 +171,8 @@ export function buildInvestigationQuery(question: string): InvestigationQuery {
     || /\bentry\s*point\b/i.test(question);
   const authentication = normalized.some((term) => ["auth", "authorize", "authorization", "login", "signin", "signup", "session", "oauth", "jwt"].includes(term));
   const database = normalized.some((term) => ["database", "db", "prisma", "sql", "postgres", "postgresql", "mysql", "sqlite", "mongodb", "schema", "datasource", "orm"].includes(term));
+  const apiFlow = normalized.some((term) => ["api", "route", "endpoint", "request", "response", "handler", "middleware", "validation", "service"].includes(term));
+  const architecture = normalized.some((term) => ["architecture", "module", "interact", "overview", "structure", "layer"].includes(term));
   const searchTerms = [...new Set([
     ...terms, ...normalized,
     ...(configuration ? ["config", "settings", "setup"] : []),
@@ -92,10 +180,12 @@ export function buildInvestigationQuery(question: string): InvestigationQuery {
     ...(startup ? ["server", "start", "listen", "dev", "scripts", "main", "createServer"] : []),
     ...(authentication ? ["auth", "session", "login", "NextAuth"] : []),
     ...(database ? ["prisma", "db", "database", "PrismaClient", "Pool"] : []),
+    ...(apiFlow ? ["route", "handler", "request", "validate", "service"] : []),
+    ...(architecture ? ["app", "lib", "services", "components"] : []),
   ])].slice(0, 24);
   return {
     terms, searchTerms, configuration, dependency, testing: isTestInvestigation(question),
-    startup, authentication, database,
+    startup, authentication, database, apiFlow, architecture,
   };
 }
 
@@ -109,11 +199,14 @@ export interface SourceCandidate {
   readonly content: string;
 }
 
+export type GraphAnchorRole = "entry" | "execution" | "component" | "import-fallback";
+
 export interface SourceAnchor {
   readonly filePath: string;
   readonly name: string;
   readonly startLine: number | null;
   readonly endLine: number | null;
+  readonly graphRole?: GraphAnchorRole;
 }
 
 export interface SourceRanking {
@@ -159,6 +252,7 @@ const INTENT_WORDS = new Set([
   "server", "start", "startup", "boot", "bootstrap", "listen", "launch", "entry", "entrypoint", "run",
   "auth", "login", "signin", "signup", "session",
   "database", "db", "schema",
+  "trace", "workflow", "flow", "overall", "happen", "until",
 ]);
 
 export function startupPath(path: string): boolean {
@@ -227,6 +321,7 @@ export function scoreInvestigationExcerpt(input: {
   query: InvestigationQuery;
   anchorName?: string;
   hasAnchor?: boolean;
+  graphRole?: GraphAnchorRole;
   preferred?: boolean;
   weight?: (matches: readonly string[]) => number;
 }): { score: number; reasons: string[]; matches: string[] } {
@@ -266,6 +361,10 @@ export function scoreInvestigationExcerpt(input: {
     score *= 0.4; reasons.push("import-only fragment");
   }
   if (input.preferred) { score += 3; reasons.push("prior citation"); }
+  if (input.graphRole === "entry") { score += 7; reasons.push("entry point"); }
+  else if (input.graphRole === "execution") { score += 6; reasons.push("execution path"); }
+  else if (input.graphRole === "component") { score += 4; reasons.push("component reference"); }
+  else if (input.graphRole === "import-fallback") { score += 1; reasons.push("import fallback"); }
   if (input.hasAnchor && !symbolMatches.length) { score += 0.5; reasons.push("source location"); }
   if (isTestSourcePath(filePath) && score > 0) {
     score *= query.testing ? 1.5 : 0.5;
@@ -287,6 +386,40 @@ function configurationPath(path: string): boolean {
 
 function manifestPath(path: string): boolean {
   return /(^|\/)(package\.json|pyproject\.toml|requirements[^/]*\.txt|cargo\.toml|go\.mod|gemfile|pom\.xml|build\.gradle(?:\.kts)?)$/i.test(path);
+}
+
+export function expandSourceWindowsForRange(
+  lines: readonly string[],
+  rawStartLine: number,
+  rawEndLine: number,
+  maxLines = MAX_SOURCE_WINDOW_LINES,
+  overlap = DEFAULT_WINDOW_OVERLAP_LINES,
+): Array<{ startLine: number; endLine: number; lines: string[] }> {
+  if (!lines.length) return [];
+  const boundedMax = Math.max(1, Math.min(maxLines, MAX_SOURCE_WINDOW_LINES));
+  const safeStart = Math.max(1, Math.min(rawStartLine, lines.length));
+  const safeEnd = Math.max(safeStart, Math.min(rawEndLine, lines.length));
+  const totalSpan = safeEnd - safeStart + 1;
+  if (totalSpan <= boundedMax) {
+    return [{
+      startLine: safeStart,
+      endLine: safeEnd,
+      lines: lines.slice(safeStart - 1, safeEnd),
+    }];
+  }
+  const safeOverlap = Math.max(0, Math.min(overlap, Math.floor(boundedMax / 3)));
+  const step = Math.max(1, boundedMax - safeOverlap);
+  const windows: Array<{ startLine: number; endLine: number; lines: string[] }> = [];
+  for (let start = safeStart; start <= safeEnd; start += step) {
+    const end = Math.min(safeEnd, start + boundedMax - 1);
+    windows.push({
+      startLine: start,
+      endLine: end,
+      lines: lines.slice(start - 1, end),
+    });
+    if (end >= safeEnd) break;
+  }
+  return windows;
 }
 
 export function rankSourceWindows(
@@ -322,8 +455,10 @@ export function rankSourceWindows(
         hitBuckets.set(bucket, { line: index + 1, name: "", hits });
       }
     });
-    const centers = [
-      ...fileAnchors.map((anchor) => ({ line: anchor.startLine!, name: anchor.name })),
+    const centers: Array<{ line: number; endLine?: number | null; name: string; graphRole?: GraphAnchorRole }> = [
+      ...fileAnchors.map((anchor) => ({
+        line: anchor.startLine!, endLine: anchor.endLine, name: anchor.name, graphRole: anchor.graphRole,
+      })),
       ...[...hitBuckets.values()].sort((a, b) => b.hits - a.hits || a.line - b.line).slice(0, 96),
       ...(preferred.has(file.filePath) && !fileAnchors.length ? [{ line: 1, name: "" }] : []),
       ...(query.configuration && configurationPath(file.filePath)
@@ -333,26 +468,43 @@ export function rankSourceWindows(
         || query.database && databasePath(file.filePath)
         ? [{ line: 1, name: "" }] : []),
     ];
-    const seen = new Set<number>();
+    const seen = new Set<string>();
     for (const center of centers) {
-      const startLine = Math.max(1, center.line - 4);
-      if (seen.has(startLine)) continue;
-      seen.add(startLine);
-      const endLine = Math.min(lines.length, startLine + 23);
-      const excerpt = lines.slice(startLine - 1, endLine);
-      const subjectPresent = hasInvestigationSubject(file.filePath, excerpt.join("\n"), terms, query, center.name);
-      const subjectFiltered = query.configuration || query.dependency || query.startup || query.authentication || query.database;
-      if (!subjectPresent && subjectFiltered && !preferred.has(file.filePath)) {
-        decisions.push({ filePath: file.filePath, startLine, endLine, score: 0,
-          reasons: ["no matching subject or applicable domain evidence"], decision: "subject-mismatch" });
-        continue;
+      const hasMultiLineBounds = center.endLine !== null && center.endLine !== undefined && center.endLine > center.line;
+      const slices = hasMultiLineBounds
+        ? expandSourceWindowsForRange(
+            lines,
+            Math.max(1, center.line - 2),
+            Math.min(lines.length, center.endLine! + 2),
+            MAX_SOURCE_WINDOW_LINES,
+            DEFAULT_WINDOW_OVERLAP_LINES,
+          )
+        : (() => {
+            const startLine = Math.max(1, center.line - 4);
+            const endLine = Math.min(lines.length, startLine + 23);
+            return [{ startLine, endLine, lines: lines.slice(startLine - 1, endLine) }];
+          })();
+      for (const slice of slices) {
+        const rangeKey = `${slice.startLine}:${slice.endLine}`;
+        if (seen.has(rangeKey)) continue;
+        seen.add(rangeKey);
+        const { startLine, endLine, lines: excerpt } = slice;
+        const isExecutionGraphAnchor = center.graphRole === "entry" || center.graphRole === "execution" || center.graphRole === "component";
+        const subjectPresent = hasInvestigationSubject(file.filePath, excerpt.join("\n"), terms, query, center.name);
+        const subjectFiltered = query.configuration || query.dependency || query.startup || query.authentication || query.database;
+        if (!subjectPresent && subjectFiltered && !preferred.has(file.filePath) && !isExecutionGraphAnchor) {
+          decisions.push({ filePath: file.filePath, startLine, endLine, score: 0,
+            reasons: ["no matching subject or applicable domain evidence"], decision: "subject-mismatch" });
+          continue;
+        }
+        const { score, reasons } = scoreInvestigationExcerpt({ filePath: file.filePath, lines: excerpt, terms, query,
+          anchorName: center.name, hasAnchor: Boolean(center.name), graphRole: center.graphRole,
+          preferred: preferred.has(file.filePath), weight });
+        if (!score) continue;
+        ranked.push({ filePath: file.filePath, commitSha: file.commitSha, startLine, endLine,
+          lines: excerpt, ranking: { score, reasons, anchorLine: center.line, anchorName: center.name,
+            preferred: preferred.has(file.filePath), termWeights } });
       }
-      const { score, reasons } = scoreInvestigationExcerpt({ filePath: file.filePath, lines: excerpt, terms, query,
-        anchorName: center.name, hasAnchor: Boolean(center.name), preferred: preferred.has(file.filePath), weight });
-      if (!score) continue;
-      ranked.push({ filePath: file.filePath, commitSha: file.commitSha, startLine, endLine,
-        lines: excerpt, ranking: { score, reasons, anchorLine: center.line, anchorName: center.name,
-          preferred: preferred.has(file.filePath), termWeights } });
     }
   }
   ranked.sort((a, b) => (b.ranking?.score ?? 0) - (a.ranking?.score ?? 0)

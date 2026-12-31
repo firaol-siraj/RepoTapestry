@@ -170,3 +170,211 @@ export function budgetInvestigationContext(input: {
     previousAnswerOmitted: Boolean(input.previousAnswer && !previousAnswer),
   };
 }
+
+export interface CompactVerifiedNote {
+  readonly id: string;
+  readonly filePath: string;
+  readonly summary: string;
+  readonly citationIndices: readonly number[];
+  readonly symbol?: string;
+}
+
+export interface StageContextBudgetResult {
+  readonly user: string;
+  readonly windows: SourceWindow[];
+  readonly relationships: ContextRelationship[];
+  readonly includedNotes: CompactVerifiedNote[];
+  readonly omittedNotes: number;
+  readonly splitWindows: number;
+  readonly omittedWindows: number;
+  readonly estimatedInputTokens: number;
+  readonly inputLimit: number;
+}
+
+function fitWindowToBudget(
+  window: SourceWindow,
+  canFit: (candidate: SourceWindow) => boolean,
+): { fitted: SourceWindow | null; wasSplit: boolean } {
+  if (canFit(window)) {
+    return { fitted: window, wasSplit: false };
+  }
+  if (!window.lines.length) {
+    return { fitted: null, wasSplit: false };
+  }
+
+  // Center around anchorLine if present within the window; otherwise start from the top.
+  const anchorOffset = window.ranking?.anchorLine !== undefined
+    && window.ranking.anchorLine >= window.startLine
+    && window.ranking.anchorLine <= window.endLine
+    ? window.ranking.anchorLine - window.startLine
+    : 0;
+
+  let lo = anchorOffset;
+  let hi = anchorOffset;
+  const makeSlice = (startIdx: number, endIdx: number): SourceWindow => ({
+    ...window,
+    startLine: window.startLine + startIdx,
+    endLine: window.startLine + endIdx,
+    lines: window.lines.slice(startIdx, endIdx + 1),
+  });
+
+  if (!canFit(makeSlice(lo, hi))) {
+    // Try line 0 in case anchor line itself was unusually long.
+    if (anchorOffset !== 0 && canFit(makeSlice(0, 0))) {
+      lo = 0;
+      hi = 0;
+    } else {
+      return { fitted: null, wasSplit: false };
+    }
+  }
+
+  // Expand symmetrically around anchor at exact line boundaries until budget is reached.
+  while (lo > 0 || hi < window.lines.length - 1) {
+    let expanded = false;
+    if (hi < window.lines.length - 1 && canFit(makeSlice(lo, hi + 1))) {
+      hi += 1;
+      expanded = true;
+    }
+    if (lo > 0 && canFit(makeSlice(lo - 1, hi))) {
+      lo -= 1;
+      expanded = true;
+    }
+    if (!expanded) break;
+  }
+
+  return { fitted: makeSlice(lo, hi), wasSplit: true };
+}
+
+/**
+ * Stage-scoped context budgeting for multi-stage investigations.
+ * - Fits 1-3 focused source windows with line-boundary splitting if a window exceeds remaining budget.
+ * - Reserves bounded space for compact verified notes from prior stages.
+ * - Filters confirmed relationships to those grounded in selected windows (or prior stage files).
+ * - Only throws ContextBudgetError if system + question alone exceed inputLimit.
+ */
+export function budgetStageContext(input: {
+  system: string;
+  question: string;
+  stageLabel?: string;
+  verifiedNotes?: readonly CompactVerifiedNote[];
+  priorFilePaths?: readonly string[];
+  windows: readonly SourceWindow[];
+  relationships: readonly ContextRelationship[];
+  contextTokens: number;
+  outputTokens: number;
+  maxWindows?: number;
+  prioritizeNotes?: boolean;
+}): StageContextBudgetResult {
+  const inputLimit = Math.min(input.contextTokens - input.outputTokens, Math.floor(input.contextTokens / 2))
+    - OLLAMA_TEMPLATE_RESERVE;
+  const maxWindows = Math.max(1, Math.min(input.maxWindows ?? 3, 3));
+
+  const render = (
+    windows: readonly SourceWindow[],
+    relationships: readonly ContextRelationship[],
+    notes: readonly CompactVerifiedNote[],
+  ) => [
+    ...(input.stageLabel ? [`STAGE: ${input.stageLabel}`] : []),
+    `QUESTION: ${input.question}`,
+    ...(notes.length
+      ? [`VERIFIED NOTES FROM PRIOR STAGES:\n${notes.map((n) => `- [${n.citationIndices.join(",")}] ${n.filePath}${n.symbol ? ` (${n.symbol})` : ""}: ${n.summary}`).join("\n")}`]
+      : []),
+    ...(relationships.length
+      ? [`CONFIRMED RELATIONSHIPS: ${JSON.stringify(relationships.map(({ source, target, type, filePath, line }) => ({ source, target, type, filePath, line })))}`]
+      : []),
+    "Only the following selected source windows are available.",
+    ...windows.map((window) => `FILE: ${window.filePath} (${window.commitSha})\n${window.lines.map((line, index) => `${window.startLine + index}: ${line}`).join("\n")}`),
+  ].join("\n\n");
+
+  const size = (
+    windows: readonly SourceWindow[],
+    relationships: readonly ContextRelationship[],
+    notes: readonly CompactVerifiedNote[],
+  ) => estimateInputTokens(input.system) + estimateInputTokens(render(windows, relationships, notes));
+
+  if (size([], [], []) > inputLimit) {
+    throw new ContextBudgetError();
+  }
+
+  // Cap verified notes so source windows always have room during extraction;
+  // during synthesis (prioritizeNotes or no windows), allow notes up to inputLimit.
+  const baseSize = size([], [], []);
+  const noteCeiling = input.prioritizeNotes || input.windows.length === 0
+    ? inputLimit
+    : baseSize + Math.floor((inputLimit - baseSize) * 0.45);
+  const includedNotes: CompactVerifiedNote[] = [];
+  const rawNotes = input.verifiedNotes ?? [];
+  for (const note of rawNotes) {
+    if (size([], [], [...includedNotes, note]) <= noteCeiling) {
+      includedNotes.push(note);
+    }
+  }
+  const omittedNotes = rawNotes.length - includedNotes.length;
+
+  // Sort candidate windows by score descending, preferring distinct files.
+  const sortedCandidates = [...input.windows].sort(
+    (a, b) => (b.ranking?.score ?? 0) - (a.ranking?.score ?? 0)
+      || a.filePath.localeCompare(b.filePath)
+      || a.startLine - b.startLine,
+  );
+  const prioritized: SourceWindow[] = [];
+  const deferred: SourceWindow[] = [];
+  const seenFiles = new Set<string>();
+  for (const w of sortedCandidates) {
+    if (!seenFiles.has(w.filePath)) {
+      seenFiles.add(w.filePath);
+      prioritized.push(w);
+    } else {
+      deferred.push(w);
+    }
+  }
+  const orderedCandidates = [...prioritized, ...deferred];
+
+  const selected: SourceWindow[] = [];
+  let splitWindows = 0;
+  let omittedWindows = 0;
+
+  for (const candidate of orderedCandidates) {
+    if (selected.length >= maxWindows) {
+      omittedWindows += 1;
+      continue;
+    }
+    const { fitted, wasSplit } = fitWindowToBudget(candidate, (slice) =>
+      size(mergeAdjacentWindows([...selected, slice]), [], includedNotes) <= inputLimit,
+    );
+    if (fitted) {
+      selected.push(fitted);
+      if (wasSplit) splitWindows += 1;
+    } else {
+      omittedWindows += 1;
+    }
+  }
+
+  const merged = mergeAdjacentWindows(selected);
+  const priorPaths = new Set(input.priorFilePaths ?? []);
+  const relationships: ContextRelationship[] = [];
+  for (const edge of input.relationships) {
+    const sourcePresent = merged.some(
+      (window) => window.filePath === edge.filePath && window.startLine <= edge.line && window.endLine >= edge.line,
+    );
+    const targetPresent = !edge.targetFilePath
+      || merged.some((window) => window.filePath === edge.targetFilePath)
+      || priorPaths.has(edge.targetFilePath);
+    if (sourcePresent && targetPresent && size(merged, [...relationships, edge], includedNotes) <= inputLimit) {
+      relationships.push(edge);
+    }
+  }
+
+  const user = render(merged, relationships, includedNotes);
+  return {
+    user,
+    windows: merged,
+    relationships,
+    includedNotes,
+    omittedNotes,
+    splitWindows,
+    omittedWindows,
+    estimatedInputTokens: estimateInputTokens(input.system) + estimateInputTokens(user),
+    inputLimit,
+  };
+}

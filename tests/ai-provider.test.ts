@@ -1,7 +1,7 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { z } from "zod";
-import { generateStructured, getAiProviderConfig, getAiProviderStatus } from "../src/lib/ai/provider";
+import { generateStructured, getAiProviderConfig, getAiProviderStatus, getOllamaStageOutputTokens } from "../src/lib/ai/provider";
 import { ServiceError } from "../src/lib/services/errors";
 
 const originalFetch = globalThis.fetch;
@@ -90,6 +90,25 @@ describe("Ollama structured generation", () => {
     });
   });
 
+  it("computes per-stage Ollama output budgets and clamps configOverride.maxOutputTokens to contextTokens/3", async () => {
+    assert.equal(getOllamaStageOutputTokens("extraction", 4096, 4096), 512);
+    assert.equal(getOllamaStageOutputTokens("synthesis", 4096, 4096), 1024);
+    assert.equal(getOllamaStageOutputTokens("extraction", 4096, 1024), 341);
+
+    configure();
+    mockFetch((_url, init) => {
+      const parsed = JSON.parse(String(init?.body)) as { options: { num_predict: number; num_ctx: number } };
+      assert.equal(parsed.options.num_ctx, 4096);
+      assert.equal(parsed.options.num_predict, Math.floor(4096 / 3));
+      return json({ message: { role: "assistant", content: '{"answer":"yes"}' } });
+    });
+    const res = await generateStructured({
+      ...options,
+      configOverride: { ollamaContextTokens: 4096, maxOutputTokens: 3000 },
+    });
+    assert.equal(res.data.answer, "yes");
+  });
+
   it("accepts absent usage and validates JSON and response shape", async () => {
     configure();
     mockFetch((url) => {
@@ -109,6 +128,25 @@ describe("Ollama structured generation", () => {
     mockFetch(() => json({ message: { content: '{"answer":"no"}' } }));
     const refined = schema.refine((value) => value.answer === "yes");
     await assert.rejects(generateStructured({ ...options, schema: refined }), gatewayError(/invalid structured/));
+  });
+
+  it("extracts JSON wrapped in Markdown or prose and reports truncated length output explicitly", async () => {
+    configure();
+    mockFetch(() => json({
+      message: { content: 'Here is the result:\n```json\n{"answer":"yes"}\n```\nDone.' },
+    }));
+    assert.equal((await generateStructured(options)).data.answer, "yes");
+
+    mockFetch(() => json({
+      message: { content: 'Result: {"answer":"yes"} trailing text' },
+    }));
+    assert.equal((await generateStructured(options)).data.answer, "yes");
+
+    mockFetch(() => json({
+      done_reason: "length",
+      message: { content: '{"answer":"ye' },
+    }));
+    await assert.rejects(generateStructured(options), gatewayError(/truncated/));
   });
 
   it("reports HTTP and connection failures without response or URL details", async () => {

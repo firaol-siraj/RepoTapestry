@@ -308,4 +308,298 @@ describe("investigation claim verification", () => {
     assert.equal(rejected.rejectionReasons["range-out-of-bounds"], 1);
     assert.equal(rejected.rejectionReasons["file-not-retrieved"], 1);
   });
+
+  it("preserves valid shortAnswer when a step has a dangling citation index in local schema", () => {
+    const prismaFiles = new Map([["src/lib/prisma.ts", {
+      commitSha: "abc1234",
+      lines: [
+        "export const prisma = new PrismaClient({ adapter });",
+      ],
+      ranges: [{ start: 1, end: 1 }],
+    }]]);
+    const parsed = localInvestigationOutputSchema.parse({
+      shortAnswer: [{ text: "Initializes PrismaClient.", citationIndex: 24, claim: { kind: "source" } }],
+      steps: [{ phase: "Init", heading: "Init", description: "Line 1", citationIndices: [1], claim: { kind: "source" } }],
+      citations: [{ index: 24, filePath: "src/lib/prisma.ts", startLine: 1, endLine: 1 }],
+    });
+    const verified = verifyModelOutput(parsed, prismaFiles, ["prisma"], new Set(), "How is the database client initialized?");
+    assert.equal(verified.shortAnswer.length, 1);
+    assert.match(verified.shortAnswer[0]?.text ?? "", /new PrismaClient/);
+    assert.equal(verified.resolvedSteps.length, 0);
+    assert.equal(verified.rejectionReasons["missing-structured-claim"], 1);
+  });
+
+  it("resolves line-based citations spanning >12 lines within retrieved ranges and rejects blank-line citations", () => {
+    const devshelfPrisma = new Map([["src/lib/prisma.ts", {
+      commitSha: "a994232",
+      lines: [
+        'import "server-only";',
+        "",
+        'import { PrismaClient } from "@/generated/prisma/client";',
+        'import { PrismaPg } from "@prisma/adapter-pg";',
+        'import { serverEnv } from "@/lib/env/server";',
+        "",
+        "const globalForPrisma = globalThis as unknown as {",
+        "  prisma: PrismaClient | undefined;",
+        "};",
+        "",
+        "const adapter = new PrismaPg({",
+        "  connectionString: serverEnv.DATABASE_URL,",
+        "});",
+        "",
+        "export const prisma =",
+        "  globalForPrisma.prisma ??",
+        "  new PrismaClient({",
+        "    adapter,",
+        "    log:",
+        '      serverEnv.NODE_ENV === "development"',
+        '        ? ["query", "warn", "error"]',
+        '        : ["error"],',
+        "  });",
+      ],
+      ranges: [{ start: 1, end: 23 }],
+    }]]);
+    const parsed = localInvestigationOutputSchema.parse({
+      shortAnswer: [{ text: "Creates PrismaPg and PrismaClient.", citationIndex: 1, claim: { kind: "source" } }],
+      steps: [{ phase: "Init", heading: "Initialize", description: "Adapter + client", citationIndices: [1], claim: { kind: "source" } }],
+      citations: [{ index: 1, filePath: "src/lib/prisma.ts", startLine: 11, endLine: 23 }],
+    });
+    const ok = verifyModelOutput(parsed, devshelfPrisma, ["database", "client", "prisma"], new Set(), "How is the database client initialized?");
+    assert.equal(ok.shortAnswer.length, 1);
+    assert.equal(ok.resolvedSteps.length, 1);
+    assert.equal(ok.verifiedCitations.length, 1);
+    assert.deepEqual(ok.rejectionReasons, {});
+
+    // Blank line alone must still be rejected as missing-quote-or-symbol.
+    const blank = localInvestigationOutputSchema.parse({
+      shortAnswer: [{ text: "Blank.", citationIndex: 1, claim: { kind: "source" } }],
+      steps: [],
+      citations: [{ index: 1, filePath: "src/lib/prisma.ts", startLine: 10, endLine: 10 }],
+    });
+    const rejectedBlank = verifyModelOutput(blank, devshelfPrisma, ["prisma"], new Set(), "How is the database client initialized?");
+    assert.equal(rejectedBlank.shortAnswer.length, 0);
+    assert.equal(rejectedBlank.rejectionReasons["missing-quote-or-symbol"], 1);
+  });
+
+  it("rejects export-header-only citation for database initialization while accepting complete initialization sequence", () => {
+    const devshelfPrisma = new Map([["src/lib/prisma.ts", {
+      commitSha: "a994232",
+      lines: [
+        'import "server-only";',
+        "",
+        'import { PrismaClient } from "@/generated/prisma/client";',
+        'import { PrismaPg } from "@prisma/adapter-pg";',
+        'import { serverEnv } from "@/lib/env/server";',
+        "",
+        "const globalForPrisma = globalThis as unknown as {",
+        "  prisma: PrismaClient | undefined;",
+        "};",
+        "",
+        "const adapter = new PrismaPg({",
+        "  connectionString: serverEnv.DATABASE_URL,",
+        "});",
+        "",
+        "export const prisma =",
+        "  globalForPrisma.prisma ??",
+        "  new PrismaClient({",
+        "    adapter,",
+        "    log:",
+        '      serverEnv.NODE_ENV === "development"',
+        '        ? ["query", "warn", "error"]',
+        '        : ["error"],',
+        "  });",
+      ],
+      ranges: [{ start: 1, end: 23 }],
+    }]]);
+
+    // Case 1: Trivial export-header-only citation ("export const prisma =") must be rejected.
+    const trivial = localInvestigationOutputSchema.parse({
+      shortAnswer: [{ text: "Exports prisma.", citationIndex: 1, claim: { kind: "source" } }],
+      steps: [],
+      citations: [{ index: 1, filePath: "src/lib/prisma.ts", startLine: 15, endLine: 15 }],
+    });
+    const rejectedTrivial = verifyModelOutput(trivial, devshelfPrisma, ["database", "client", "prisma"], new Set(), "How is the database client initialized?");
+    assert.deepEqual(rejectedTrivial.shortAnswer, []);
+    assert.ok((rejectedTrivial.rejectionReasons["incomplete-evidence"] ?? 0) >= 1);
+    assert.ok(rejectedTrivial.markers.some((m) => m.kind === "not_found" && /complete implementation/i.test(m.body)));
+
+    // Case 2: Complete initialization sequence (PrismaPg adapter + PrismaClient instantiation) passes.
+    const complete = localInvestigationOutputSchema.parse({
+      shortAnswer: [
+        { text: "Creates PrismaPg adapter.", citationIndex: 1, claim: { kind: "source" } },
+        { text: "Instantiates PrismaClient with singleton fallback.", citationIndex: 2, claim: { kind: "source" } },
+      ],
+      steps: [
+        { phase: "Adapter", heading: "Create adapter", description: "PrismaPg", citationIndices: [1], claim: { kind: "source" } },
+        { phase: "Client", heading: "Create client", description: "PrismaClient", citationIndices: [2], claim: { kind: "source" } },
+      ],
+      citations: [
+        { index: 1, filePath: "src/lib/prisma.ts", startLine: 11, endLine: 13 },
+        { index: 2, filePath: "src/lib/prisma.ts", startLine: 15, endLine: 23 },
+      ],
+    });
+    const accepted = verifyModelOutput(complete, devshelfPrisma, ["database", "client", "prisma"], new Set(), "How is the database client initialized?");
+    assert.equal(accepted.shortAnswer.length, 2);
+    assert.equal(accepted.resolvedSteps.length, 2);
+    assert.match(accepted.shortAnswer[0]?.text ?? "", /new PrismaPg/);
+    assert.match(accepted.shortAnswer[1]?.text ?? "", /new PrismaClient/);
+  });
+
+  it("requires both adapter and client evidence when the retrieved initialization flow constructs both, and rejects unrelated files", () => {
+    const devshelfSources = new Map([
+      ["src/lib/prisma.ts", {
+        commitSha: "a994232",
+        lines: [
+          'import "server-only";',
+          "",
+          'import { PrismaClient } from "@/generated/prisma/client";',
+          'import { PrismaPg } from "@prisma/adapter-pg";',
+          'import { serverEnv } from "@/lib/env/server";',
+          "",
+          "const globalForPrisma = globalThis as unknown as {",
+          "  prisma: PrismaClient | undefined;",
+          "};",
+          "",
+          "const adapter = new PrismaPg({",
+          "  connectionString: serverEnv.DATABASE_URL,",
+          "});",
+          "",
+          "export const prisma =",
+          "  globalForPrisma.prisma ??",
+          "  new PrismaClient({",
+          "    adapter,",
+          "    log:",
+          '      serverEnv.NODE_ENV === "development"',
+          '        ? ["query", "warn", "error"]',
+          '        : ["error"],',
+          "  });",
+        ],
+        ranges: [{ start: 1, end: 23 }],
+      }],
+      ["src/lib/signup-limiter.ts", {
+        commitSha: "a994232",
+        lines: [
+          'import { Pool } from "pg";',
+          "const limiterPool = new Pool({ connectionString: process.env.DATABASE_URL });",
+        ],
+        ranges: [{ start: 1, end: 2 }],
+      }],
+    ]);
+
+    // 1. PrismaClient alone (lines 15-18) is rejected when PrismaPg is also in src/lib/prisma.ts.
+    const clientOnly = localInvestigationOutputSchema.parse({
+      shortAnswer: [{ text: "Instantiates PrismaClient.", citationIndex: 1, claim: { kind: "source" } }],
+      steps: [],
+      citations: [{ index: 1, filePath: "src/lib/prisma.ts", startLine: 15, endLine: 18 }],
+    });
+    const resClientOnly = verifyModelOutput(clientOnly, devshelfSources, ["database", "client", "prisma"], new Set(), "How is the database client initialized?");
+    assert.deepEqual(resClientOnly.shortAnswer, []);
+    assert.ok((resClientOnly.rejectionReasons["incomplete-evidence"] ?? 0) >= 1);
+    assert.ok(resClientOnly.markers.some((m) => m.kind === "not_found" && m.title === "Insufficient verified evidence"));
+
+    // 2. PrismaPg alone (lines 11-13) is also insufficient without PrismaClient.
+    const adapterOnly = localInvestigationOutputSchema.parse({
+      shortAnswer: [{ text: "Constructs PrismaPg adapter.", citationIndex: 1, claim: { kind: "source" } }],
+      steps: [],
+      citations: [{ index: 1, filePath: "src/lib/prisma.ts", startLine: 11, endLine: 13 }],
+    });
+    const resAdapterOnly = verifyModelOutput(adapterOnly, devshelfSources, ["database", "client", "prisma"], new Set(), "How is the database client initialized?");
+    assert.deepEqual(resAdapterOnly.shortAnswer, []);
+    assert.ok((resAdapterOnly.rejectionReasons["incomplete-evidence"] ?? 0) >= 1);
+
+    // 3. Unrelated Pool from signup-limiter.ts + PrismaClient from prisma.ts cannot satisfy the prisma.ts flow.
+    const crossFileUnrelated = localInvestigationOutputSchema.parse({
+      shortAnswer: [{ text: "Instantiates PrismaClient.", citationIndex: 1, claim: { kind: "source" } }],
+      steps: [{ phase: "Pool", heading: "Pool", description: "Uses Pool.", citationIndices: [2], claim: { kind: "source" } }],
+      citations: [
+        { index: 1, filePath: "src/lib/prisma.ts", startLine: 15, endLine: 18 },
+        { index: 2, filePath: "src/lib/signup-limiter.ts", startLine: 2, endLine: 2 },
+      ],
+    });
+    const resCrossFile = verifyModelOutput(crossFileUnrelated, devshelfSources, ["database", "client", "prisma"], new Set(), "How is the database client initialized?");
+    assert.deepEqual(resCrossFile.shortAnswer, []);
+    assert.ok((resCrossFile.rejectionReasons["incomplete-evidence"] ?? 0) >= 1);
+
+    // 4. Adapter in steps + Client in shortAnswer from the same initialization file passes.
+    const splitFlow = localInvestigationOutputSchema.parse({
+      shortAnswer: [{ text: "Instantiates PrismaClient.", citationIndex: 2, claim: { kind: "source" } }],
+      steps: [{ phase: "Adapter", heading: "Create adapter", description: "Creates PrismaPg.", citationIndices: [1], claim: { kind: "source" } }],
+      citations: [
+        { index: 1, filePath: "src/lib/prisma.ts", startLine: 11, endLine: 13 },
+        { index: 2, filePath: "src/lib/prisma.ts", startLine: 15, endLine: 18 },
+      ],
+    });
+    const resSplitFlow = verifyModelOutput(splitFlow, devshelfSources, ["database", "client", "prisma"], new Set(), "How is the database client initialized?");
+    assert.equal(resSplitFlow.shortAnswer.length, 1);
+    assert.equal(resSplitFlow.resolvedSteps.length, 1);
+    assert.equal(resSplitFlow.verifiedCitations.length, 2);
+    assert.doesNotMatch(resSplitFlow.shortAnswer[0]?.text ?? "", /\\n|\\"/);
+
+    // 5. Existing single-step database initialization without a separate adapter still passes.
+    const simplePrisma = new Map([["src/lib/prisma.ts", {
+      commitSha: "b111111",
+      lines: [
+        'import { PrismaClient } from "@prisma/client";',
+        "export const prisma = new PrismaClient();",
+      ],
+      ranges: [{ start: 1, end: 2 }],
+    }]]);
+    const simpleOutput = localInvestigationOutputSchema.parse({
+      shortAnswer: [{ text: "Creates PrismaClient.", citationIndex: 1, claim: { kind: "source" } }],
+      steps: [],
+      citations: [{ index: 1, filePath: "src/lib/prisma.ts", startLine: 2, endLine: 2 }],
+    });
+    const resSimple = verifyModelOutput(simpleOutput, simplePrisma, ["database", "client", "prisma"], new Set(), "How is the database client initialized?");
+    assert.equal(resSimple.shortAnswer.length, 1);
+    assert.deepEqual(resSimple.rejectionReasons, {});
+  });
+
+  it("renders concise grounded explanations and step headings while still rejecting ungrounded prose", () => {
+    const loginFiles = new Map([["src/app/(auth)/login/login-form.tsx", {
+      commitSha: "c123456",
+      lines: [
+        "export function LoginForm() {",
+        '  return <Input id="password" name="password" type="password" autoComplete="current-password" />;',
+        "}",
+      ],
+      ranges: [{ start: 1, end: 3 }],
+    }]]);
+
+    const grounded = localInvestigationOutputSchema.parse({
+      shortAnswer: [{
+        text: "LoginForm renders the password Input field with current-password autoComplete for user sign-in.",
+        citationIndex: 1,
+        claim: { kind: "source" },
+      }],
+      steps: [{
+        phase: "Form rendering",
+        heading: "Render password Input in LoginForm",
+        description: "LoginForm renders the password Input with autoComplete set to current-password.",
+        citationIndices: [1],
+        claim: { kind: "source" },
+      }],
+      citations: [{ index: 1, filePath: "src/app/(auth)/login/login-form.tsx", startLine: 1, endLine: 3 }],
+    });
+
+    const verified = verifyModelOutput(grounded, loginFiles, ["login", "password"], new Set(), "How does the login form render the password field?");
+    assert.equal(verified.shortAnswer.length, 1);
+    assert.match(verified.shortAnswer[0]?.text ?? "", /^LoginForm renders the password Input/);
+    assert.doesNotMatch(verified.shortAnswer[0]?.text ?? "", /indexed source contains/);
+    assert.equal(verified.resolvedSteps[0]?.heading, "Render password Input in LoginForm");
+    assert.match(verified.resolvedSteps[0]?.description ?? "", /^LoginForm renders the password Input/);
+
+    // Invented numeric claims not present in source must still fall back to exact source observation.
+    const ungroundedNumber = localInvestigationOutputSchema.parse({
+      shortAnswer: [{
+        text: "LoginForm renders the password Input with 99 validation retries.",
+        citationIndex: 1,
+        claim: { kind: "source" },
+      }],
+      steps: [],
+      citations: [{ index: 1, filePath: "src/app/(auth)/login/login-form.tsx", startLine: 1, endLine: 3 }],
+    });
+    const fallback = verifyModelOutput(ungroundedNumber, loginFiles, ["login", "password"], new Set(), "How does the login form render the password field?");
+    assert.match(fallback.shortAnswer[0]?.text ?? "", /indexed source contains/);
+    assert.doesNotMatch(fallback.shortAnswer[0]?.text ?? "", /99 validation retries/);
+  });
 });
